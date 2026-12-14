@@ -1,0 +1,31 @@
+# 环境与凭据
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行产物
+*.log
+*.jsonl
+budget.json
+answer.txt
+trace.jsonl
+run-*/
+
+# 抓取临时文件
+*.html
+*.pdf
+*.png
+*.jpg
+att1
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
