@@ -18,6 +18,9 @@ answer.txt
 trace.jsonl
 run-*/
 
+# 但仓库自带的演示轨迹要保留
+!docs/demo/*.jsonl
+
 # 抓取临时文件
 *.html
 *.pdf

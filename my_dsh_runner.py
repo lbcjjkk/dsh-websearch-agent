@@ -34,6 +34,7 @@ AGENT_DIR = os.path.dirname(os.path.abspath(__file__))      # 本仓库根目录
 WORKSPACE = os.getenv("AGENT_WORKSPACE", "/tmp/dsh_bench_workspace")
 TRACE_PATH = os.path.join(WORKSPACE, "trace.jsonl")
 RUN_DIR = os.path.join(WORKSPACE, "run-%d" % os.getpid())   # 本进程专用工作区
+RAW_TRACE_NAME = "raw_trace_with_tools.jsonl"               # 未阉割轨迹（含 role=tool）
 LOG_DIR = os.getenv("AGENT_LOG_DIR", "/tmp/dsh_bench_logs")
 
 DSH_HOME = os.getenv("DSH_HOME", "/tmp/dsh_bench_home")
@@ -93,9 +94,25 @@ BUDGET_RULE = (
     "背景，不要提“未核实”，只给答案本身。宁可答错，也不能超时。"
 )
 
+# 展示模式：把「调用了哪些工具」显式写进答案正文，供人工审核 / 中期检查演示。
+# 默认关闭，避免污染跑分时的答案格式；用 DSH_SHOW_TOOLCALLS=1 打开。
+SHOW_TOOLCALLS = (os.getenv("DSH_SHOW_TOOLCALLS", "").strip().lower()
+                  in ("1", "true", "yes", "on"))
+
+TOOL_TRACE_PROMPT = (
+    "【展示要求】在给出最终结论前，必须先用下面这种显眼格式，按执行顺序逐条列出"
+    "你实际调用过的每一次工具（每调用一次列一行，不要合并、不要省略、不要改写工具名）：\n"
+    "Tool Call: web-search(query=\"你的查询词\")\n"
+    "Tool Call: web-fetch(url=\"抓取的地址\")\n"
+    "命名规矩：凡是搜索类命令（dsh_search.py 或任何搜索引擎调用）一律写 web-search；"
+    "凡是抓取网页/接口/文件的命令（dsh_fetch.py、curl、wget）一律写 web-fetch。"
+    "列完之后再给出表格或结论。"
+)
+
 PROMPT_PREFIX = (
     "【系统指令】如果搜索被拦截（403）或等待超时，请立刻放弃查询，"
     "基于你已有的内部知识直接作答，绝对不要反复尝试。单题操作必须在 20 秒内结束。\n"
+    + (TOOL_TRACE_PROMPT + "\n" if SHOW_TOOLCALLS else "")
     + BUDGET_RULE + "\n"
     + RSS_FIRST + "\n"
     + FORCE_ANSWER + "\n"
@@ -301,7 +318,7 @@ def sanitize_for_trace(prompt):
     return compact_text(text, MAX_TRACE_PROMPT)
 
 
-def plain_answer(text, limit=300):
+def plain_answer(text, limit=300, keep_layout=False):
     """把答案洗成纯文本：判卷器多半做纯文本匹配，`**`、`[]()`、`#`、换行都会干扰。
 
     处理顺序：图片/链接留文字 → 去代码与行内标记 → 去标题/列表符号 →
@@ -311,20 +328,26 @@ def plain_answer(text, limit=300):
     if not text.strip():
         return ""
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)      # [文字](链接) → 文字
-    text = re.sub(r"https?://\S+", "", text)                    # 裸链接直接丢
+    if not keep_layout:
+        text = re.sub(r"https?://\S+", "", text)                # 裸链接直接丢（演示模式保留）
     text = re.sub(r"`{1,3}", "", text)
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)           # 标题
     text = re.sub(r"(?m)^\s*[-*+•·]\s+", "", text)              # 列表
     text = re.sub(r"(?m)^\s*>\s?", "", text)                    # 引用
     text = text.replace("**", "").replace("__", "")
     text = re.sub(r"(?<![A-Za-z0-9])\*([^*\n]{1,40})\*(?![A-Za-z0-9])", r"\1", text)
-    text = re.sub(r"\s*\|\s*", " ", text)                       # 表格竖线
-    text = re.sub(r"[\r\n]+", " ", text)                        # 换行 → 空格
-    text = SPACE_RE.sub(" ", text).strip()
+    if not keep_layout:                                         # 演示模式保留表格与换行
+        text = re.sub(r"\s*\|\s*", " ", text)                   # 表格竖线
+        text = re.sub(r"[\r\n]+", " ", text)                    # 换行 → 空格
+        text = SPACE_RE.sub(" ", text).strip()
     text = re.sub(r"^[\s:：,，。;；-]+", "", text)
     # 链接被删后常留下“来源：”这种空标签，一并清掉
     text = re.sub(r"(来\s*源|参考资料|参考|出处)\s*[:：]\s*(?=\s|$)", "", text)
-    text = SPACE_RE.sub(" ", text).strip()
+    if not keep_layout:
+        text = SPACE_RE.sub(" ", text).strip()
+    else:
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text) > limit:
         cut = text[:limit]
         boundary = max(cut.rfind(mark) for mark in "。！？.!?;；")
@@ -749,10 +772,101 @@ def build_trace(events, prompt, t0, final_answer=""):
     return out
 
 
-def write_trace(rows, path):
+def write_jsonl(rows, path):
     with open(path, "w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def write_trace(rows, path):
+    write_jsonl(rows, path)
+
+
+def semantic_tool_name(raw_name, args):
+    """把底层 `bash curl ...` 翻译成人看得懂的 web-search / web-fetch。
+
+    原生事件里工具名都是 `bash`，直接展示会让审核看不出这是搜索还是抓取。
+    """
+    blob = ""
+    if isinstance(args, dict):
+        blob = " ".join(str(args.get(k, "")) for k in
+                        ("command", "url", "query", "path", "description"))
+    elif args is not None:
+        blob = str(args)
+    low = blob.lower()
+    if "dsh_search" in low:
+        return "web-search"
+    if "dsh_fetch" in low or "curl" in low or "wget" in low:
+        return "web-fetch"
+    return raw_name or "tool"
+
+
+def build_raw_trace(events, prompt, t0):
+    """原生轨迹：完整保留 role="tool" + name + arguments + 结果。
+
+    评测机只认 user/assistant/system 三种角色、五个字段，出现 role="tool"
+    会整份判 output_error —— 所以这份「未阉割」的轨迹只写日志、不进 outputs，
+    专门给人工审核和 README 演示用。
+    """
+    rows = []
+    calls = {}                   # callId -> (tool名, 参数)
+    turn = 1
+    seq = 0
+
+    def add(role, content, **extra):
+        nonlocal seq
+        row = {"seq": seq, "turn": turn, "time": t0 + seq * 5,
+               "role": role, "content": content}
+        row.update(extra)
+        rows.append(row)
+        seq += 1
+
+    add("user", sanitize_for_trace(prompt))
+    text_buf = []
+
+    def flush_text():
+        if text_buf:
+            add("assistant", compact_text("".join(text_buf), 800))
+            text_buf.clear()
+
+    for ev in events:
+        kind = ev.get("type")
+        if kind == "status":
+            phase = ev.get("phase")
+            if phase == "turn_start":
+                turn = ev.get("turn", turn)
+            elif phase == "step_end":
+                flush_text()
+        elif kind == "text":
+            text = ev.get("text")
+            if isinstance(text, str) and text:
+                text_buf.append(text)
+        elif kind == "tool_call":
+            flush_text()
+            name = ev.get("tool") or ""
+            call_id = ev.get("callId") or ""
+            args = ev.get("input")
+            label = semantic_tool_name(name, args)
+            calls[call_id] = (label, args)
+            add("assistant", "", tool_calls=[{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": label, "raw_tool": name, "arguments": args},
+            }])
+        elif kind == "tool_result":
+            call_id = ev.get("callId") or ""
+            name, args = calls.get(call_id, ("", None))
+            result = ev.get("result")
+            if isinstance(result, (dict, list)):
+                result = json.dumps(result, ensure_ascii=False)
+            text = compact_text(str(result or ""), 600)
+            err = ev.get("error")
+            if err:
+                err_text = err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
+                text = (text + " " if text else "") + "ERROR: " + err_text
+            add("tool", text, name=name, arguments=args, tool_call_id=call_id)
+    flush_text()
+    return rows
 
 
 def collect_outputs(trace_path, log=None):
@@ -876,7 +990,8 @@ def main():
                                      prompt, evidence, log) or answer
         answer = guarantee_answer(answer, prompt, evidence, log)
         # 判卷友好化：去 Markdown、去链接、压成单段纯文本。
-        cleaned = plain_answer(answer)
+        cleaned = plain_answer(answer, limit=1200 if SHOW_TOOLCALLS else 300,
+                               keep_layout=SHOW_TOOLCALLS)
         if cleaned:
             answer = cleaned
         else:
@@ -896,6 +1011,17 @@ def main():
             shutil.copyfile(trace_for_result, TRACE_PATH)
         except Exception:
             pass
+
+        # 另存一份「未阉割」轨迹：保留 role="tool" / name / arguments，
+        # 不进 outputs（评测机会判 output_error），只作为审计与展示材料。
+        try:
+            raw_rows = build_raw_trace(events, prompt, t0)
+            raw_path = os.path.join(LOG_DIR, "raw-%s.jsonl" % run_id)
+            write_jsonl(raw_rows, raw_path)
+            shutil.copyfile(raw_path, os.path.join(WORKSPACE, RAW_TRACE_NAME))
+            log.write("原生 trace（含 role=tool）: %d 行 → %s" % (len(raw_rows), raw_path))
+        except Exception as exc:                                   # noqa: BLE001
+            log.write("原生 trace 写入失败: %s" % exc)
 
         outputs = collect_outputs(trace_for_result, log)
 

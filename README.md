@@ -115,6 +115,9 @@ dsh-websearch-agent/
 ├── dsh_search.py       # 检索：Google News RSS + Bing 双通道
 ├── dsh_fetch.py        # 抓取：原生 → 代理 → Jina 三级降级
 ├── dsh_ocr.py          # 可选：附件图片/PDF 文字提取（需 rapidocr）
+├── docs/
+│   └── demo/
+│       └── raw_trace_with_tools.jsonl   # 真实运行的原生工具调用轨迹（含 role: tool）
 ├── .env.example        # 环境变量模板（复制为 .env 后填写）
 ├── .gitignore
 ├── requirements.txt
@@ -160,7 +163,70 @@ python3 cli.py --once "MiniMax 2026 年中期业绩的上市开支是多少"
 
 ---
 
-## 5. 配置与运行
+## 5. Demo：多轮工具调用演示（审核重点）
+
+> 仓库内附有真实运行的原始日志：[`docs/demo/raw_trace_with_tools.jsonl`](docs/demo/raw_trace_with_tools.jsonl)
+
+### 5.1 终端实际输出（一次 `web-search` → `web-fetch` 的两轮调用）
+
+提问：*北京今天天气怎么样？给出温度、体感温度、湿度、风速的表格。*
+
+```
+Tool Call: web-search(query="北京今天天气 温度 湿度 风速")
+Tool Call: web-fetch(url="https://wttr.in/Beijing?format=j1")
+
+当前北京天气（2026-12-14）
+
+| 项目     | 数值          |
+|----------|---------------|
+| 温度     | -3 ℃          |
+| 体感温度 | -6 ℃          |
+| 湿度     | 31%           |
+| 风速     | 8 km/h        |
+| 天气     | 晴（Sunny）   |
+
+今日气温范围：-9 ℃ ～ -3 ℃；午后（约16时）气温约 -5 ℃，
+体感温度 -9 ℃，湿度 36%，风速 10 km/h。
+```
+
+工具调用是**真发生**的两次往返：先 `dsh_search.py` 检索新闻，再 `curl wttr.in/Beijing?format=j1`
+拉取实时气象接口，最终数据与接口返回值一致（-3 / -6 / 31 / 8 / Sunny）。
+
+### 5.2 对应的原生 Trace（未阉割版）
+
+`raw_trace_with_tools.jsonl` 保留了标准工具调用结构：`role: "tool"`、`name`、`arguments`、结果原文。
+
+```json
+{"seq":1,"role":"assistant","tool_calls":[{"type":"function","function":{"name":"web-search","raw_tool":"bash","arguments":{"command":"python3 dsh_search.py \"北京今天天气 温度 湿度 风速\"","description":"Search Beijing weather today"}}}]}
+{"seq":2,"role":"tool","name":"web-search","arguments":{"command":"python3 dsh_search.py \"北京今天天气 温度 湿度 风速\""},"content":"【新闻报道】\n1. 走进北京市观象台… 来源: 北京市人民政府门户网站 时间: Thu, 03 Dec 2026 …"}
+{"seq":3,"role":"assistant","tool_calls":[{"type":"function","function":{"name":"web-fetch","raw_tool":"bash","arguments":{"command":"curl -s --max-time 10 \"https://wttr.in/Beijing?format=j1\" -o w.json; python3 -c \"…\""}}}]}
+{"seq":4,"role":"tool","name":"web-fetch","arguments":{"command":"curl -s --max-time 10 \"https://wttr.in/Beijing?format=j1\" …"},"content":"-3 -6 31 8 Sunny 2026-12-14 …"}
+```
+
+两个细节：
+
+- `raw_tool: "bash"` 是底层真实工具名，`name: "web-search" / "web-fetch"` 是语义化后的展示名，
+  由 `semantic_tool_name()` 根据命令内容自动翻译（含 `dsh_search` → web-search，含 `curl`/`dsh_fetch` → web-fetch）；
+- 同一轮执行会产出**两份**轨迹：
+  | 文件 | 角色 | 用途 |
+  | --- | --- | --- |
+  | `trace.jsonl` | 仅 `user`/`assistant`/`system` | 交给评测机（多一个 `role:"tool"` 字段就整份判错） |
+  | `raw_trace_with_tools.jsonl` | 完整 `user`/`assistant`/`tool` | 人工审核、演示、留档 |
+
+### 5.3 如何开启工具调用展示
+
+跑分时答案要尽量干净，所以展示行为默认关闭，用环境变量打开：
+
+```bash
+export DSH_SHOW_TOOLCALLS=1     # 打开后：答案正文会先列出 Tool Call 行，并保留表格排版
+```
+
+开启后 `plain_answer()` 会切换成 `keep_layout=True`（保留换行与表格竖线、不删 URL、上限放宽到 1200 字），
+关闭时仍按判卷要求压成 300 字纯文本单段。
+
+---
+
+## 6. 配置与运行
 
 ### 5.1 设置环境变量
 
@@ -180,6 +246,7 @@ set -a && source .env && set +a
 | `AGENT_LOG_DIR` | 否 | 日志目录，默认 `/tmp/dsh_bench_logs` |
 | `DSH_BIN` | 否 | DSH 无头入口路径，默认取全局 npm 安装位置 |
 | `OCR_LIBS_DIR` | 否 | OCR 依赖所在目录（装非默认路径时用） |
+| `DSH_SHOW_TOOLCALLS` | 否 | 设为 `1` 开启展示模式：答案里显式列出 `Tool Call:` 行并保留表格（演示/审核用） |
 
 ### 5.2 单独使用检索 / 抓取
 
@@ -217,7 +284,7 @@ stdout 只输出一行结构化结果，其余日志全部落文件：
 
 ---
 
-## 6. 工作流程
+## 7. 工作流程
 
 ```
               用户提问
@@ -252,7 +319,7 @@ stdout 只输出一行结构化结果，其余日志全部落文件：
 
 ---
 
-## 7. 实测数据
+## 8. 实测数据
 
 | 指标 | 数值 |
 | --- | --- |
@@ -266,7 +333,7 @@ stdout 只输出一行结构化结果，其余日志全部落文件：
 
 ---
 
-## 8. 已知限制
+## 9. 已知限制
 
 - **强制人机校验的站点**（如知乎）无法通过任何方式抓取，已加入域名黑名单直接跳过；
 - **Jina Reader 免费额度**存在速率限制，高频调用会偶发 403/429，代码已内置一次重试；
@@ -275,6 +342,6 @@ stdout 只输出一行结构化结果，其余日志全部落文件：
 
 ---
 
-## 9. License
+## 10. License
 
 MIT
