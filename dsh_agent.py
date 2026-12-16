@@ -356,7 +356,7 @@ def read_attachments(prompt, baseurl, key):
             try:
                 mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
                 # 不要附带整道复杂题目：模型会陷入长推理把 max_tokens 耗尽，content 变空。
-                ask = "观察图片，输出图中物体、数量、文字和搜索词。"
+                ask = "观察图片，逐一数出画面中每个独立物体（包括虚化、半透明、背景或部分遮挡的物体），不要把独立物体当成倒影；输出物体、总数、文字和搜索词。"
                 parts = [{"type": "text", "text": ask},
                          {"type": "image_url",
                           "image_url": {"url": "data:%s;base64,%s"
