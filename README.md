@@ -47,7 +47,7 @@
 | `selftest.py` | 离线自测脚本：逐题调用 Agent、校验关键词、统计每题耗时（支持图片附件） |
 | `selftest_questions.jsonl` | 11 道加难自测题（时政/体育/学术/统计/协议/图片/PDF 财报），也可换成自己的题库 |
 | `test_assets/` | 自测用图片素材 |
-| `cli.py` | 终端交互式命令行入口（调用 `dsh_agent.py`） |
+| `cli.py` | 终端聊天界面（聊天气泡框、加载动画、工具调用统计；支持 `--once` 单次提问） |
 | `web_chat.py` / `web_chat.html` | 本地网页聊天框界面（纯标准库 HTTP 服务 + 单页聊天 UI） |
 | `my_dsh_runner.py` | 早期版本的单文件 runner（保留作参考） |
 
@@ -82,11 +82,27 @@ python3 selftest.py my_questions.jsonl   # 自定义题库（JSONL：question / 
 并打印 PASS/FAIL、耗时和答案；默认读取 `/root/.ds_key`（或用 `DSH_API_KEY` / `--key-file` 指定）。
 系统依赖：PDF 解析需要 `poppler-utils`（`pdftotext`）。
 
-### 交互式命令行
+### 终端聊天界面
+
+```bash
+python3 cli.py
+```
+
+直接在终端进入聊天式界面：`YOU` / `DSH AGENT` 气泡框、联网搜索加载动画、回答后显示
+`web_search × N · web_fetch × M · 用时` 统计。支持 `/help`、`/clear`、`/status`、`/exit`。
+
+默认网关为 `https://api.deepseek.com/v1`、模型 `deepseek-flash`；密钥自动读取
+`AGENT_API_KEY`、`~/.ds_key` 或 `/root/.ds_key`，也可以在终端里设置：
 
 ```bash
 export AGENT_BASE_URL=https://your-gateway/v1
 export AGENT_API_KEY=sk-...
+python3 cli.py
+```
+
+单次提问（输出纯文本，适合脚本调用）：
+
+```bash
 python3 cli.py --once "北京中轴线是哪一年列入世界遗产名录的？"
 ```
 
