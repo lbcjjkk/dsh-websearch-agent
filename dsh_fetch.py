@@ -212,18 +212,22 @@ def focus_excerpts(text, focus, limit):
     hits, seen = [], set()
     for idx, line in enumerate(all_lines):
         low = line.lower()
-        score = sum(1 for t in terms if t in low)
-        if score:
-            # 短的命中行（标题/表格行）往往信息最密，连同后面两行一起给出（金额常在邻行/邻列）。
-            block = " | ".join(x.strip() for x in all_lines[idx:idx + 3] if x.strip())
-            block = block[:420]
-            key = block[:60]
-            if not block or key in seen:
-                continue
-            seen.add(key)
-            # 命中行里数字越多越可能是财务表格行（如同时含 Q2/H1 多列），优先给模型看。
-            num_bonus = min(len(re.findall(r"\d[\d,.]*", line)), 6)
-            hits.append((-score, -num_bonus, idx, block))
+        if not any(t in low for t in terms):
+            continue
+        # 短的命中行（标题/表格行）往往信息最密，连同后面两行一起给出（金额常在邻行/邻列）。
+        block = " | ".join(x.strip() for x in all_lines[idx:idx + 3] if x.strip())
+        block = block[:420]
+        key = block[:60]
+        if not block or key in seen:
+            continue
+        seen.add(key)
+        # 用合并后的 3 行一起判断命中词与数字：财务表格常把科目名和数值拆成多行。
+        block_low = block.lower()
+        score = sum(1 for t in terms if t in block_low)
+        num_bonus = min(len(re.findall(r"\d[\d,.]*", block)), 6)
+        # 短行+带数字优先，避免长段落把 1000 字预算占满而挤掉真正的表格行。
+        table_bonus = 6 if len(line.strip()) <= 90 and num_bonus else 0
+        hits.append((-(score + table_bonus), -num_bonus, idx, block))
     hits.sort()
     out, total = [], 0
     for _neg, _rank, _idx, line in hits:
