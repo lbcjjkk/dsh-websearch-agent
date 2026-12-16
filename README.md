@@ -48,6 +48,7 @@
 | `selftest_questions.jsonl` | 11 道加难自测题（时政/体育/学术/统计/协议/图片/PDF 财报），也可换成自己的题库 |
 | `test_assets/` | 自测用图片素材 |
 | `cli.py` | 终端交互式命令行入口（调用 `dsh_agent.py`） |
+| `web_chat.py` / `web_chat.html` | 本地网页聊天框界面（纯标准库 HTTP 服务 + 单页聊天 UI） |
 | `my_dsh_runner.py` | 早期版本的单文件 runner（保留作参考） |
 
 ## 3. 运行方式
@@ -88,6 +89,16 @@ export AGENT_BASE_URL=https://your-gateway/v1
 export AGENT_API_KEY=sk-...
 python3 cli.py --once "北京中轴线是哪一年列入世界遗产名录的？"
 ```
+
+### 网页聊天界面
+
+```bash
+python3 web_chat.py
+```
+
+默认监听 `127.0.0.1:7860`，在 VSCode Remote-SSH 中运行后转发 7860 端口，
+浏览器打开 `http://localhost:7860` 即可像聊天软件一样提问。
+可用 `--port` / `--host` / `--baseurl` / `--model` 调整，密钥可放 `AGENT_API_KEY` 或 `/root/.ds_key`。
 
 ### 单独使用工具
 

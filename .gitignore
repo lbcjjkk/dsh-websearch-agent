@@ -36,3 +36,5 @@ att1
 # 自测题库与素材
 !selftest_questions.jsonl
 !test_assets/dice.png
+
+!web_chat.html
