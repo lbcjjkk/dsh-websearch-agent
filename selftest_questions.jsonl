@@ -1,0 +1,11 @@
+{"id":"chem2026","question":"2026年诺贝尔化学奖授予了哪几位科学家？他们因什么研究获奖？","must":["Kagan","Soai"],"any":[["非线性","non-linear","nonlinear"],["自催化","autocatalysis"]]}
+{"id":"medicine2026","question":"2026年诺贝尔生理学或医学奖授予了哪三位科学家？他们因什么贡献获奖？","must":["Deisseroth","Hegemann","Nagel"],"any":[["光遗传","optogenetic"],["光门控","光控离子通道","light-gated"]]}
+{"id":"pritzker2026","question":"2026年普利兹克建筑奖得主是谁？来自哪个国家？","must":[],"any":[["Smiljan","斯米连","斯米尔扬"],["Radić","Radic","拉迪奇"],["智利","Chile"]]}
+{"id":"worldcup2026","question":"2026年美加墨世界杯决赛冠军是哪支球队？决赛比分是多少？","must":[],"any":[["西班牙","Spain"],["1-0","1:0","1：0","1比0","1–0"]]}
+{"id":"nba2026","question":"2025-2026赛季NBA总冠军是哪支球队？总决赛MVP是谁？","must":[],"any":[["尼克斯","Knicks"],["布伦森","Brunson"]]}
+{"id":"gii2026","question":"2026年全球创新指数（GII）排名前五的经济体依次是哪些？","must":["瑞士","瑞典","美国"],"any":[["韩国","大韩民国","Republic of Korea"],["新加坡","Singapore"]]}
+{"id":"moe2025","question":"根据教育部《2025年全国教育事业发展统计公报》，2025年全国共有高等学校多少所？其中普通本科学校多少所？高等教育毛入学率是多少？","must":["3167","1278"],"any":[["61.30","61.3"]]}
+{"id":"rfc9293","question":"请直接查阅 RFC 9293 原文，找出第 3.10.7.4 节的标题是什么？","must":["SYN-RECEIVED"],"any":[]}
+{"id":"dice_rfc4","question":"先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor 官网的对应文档，再用网页抓取工具打开原文，查出正文第 6 项列出的日期。只返回 YYYY-MM-DD 格式的日期。","image":"test_assets/dice.png","must":["1969-10-15"],"any":[]}
+{"id":"xiaomi_news","question":"小米集团2026年上半年研发开支约多少亿元人民币？","must":[],"any":[["182","181.86","181.857","18,185.7"]]}
+{"id":"xiaomi_pdf","question":"请阅读这份小米集团2026年中期业绩公告原文：https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0818/2026081801014.pdf 。其中2026年上半年（截至2026年6月30日止六个月）研发开支的精确数字是多少人民币（千元）？折合多少亿元人民币？","must":[],"any":[["18,185,665","18,185.7","181.86","181.87","181.85665"]]}
