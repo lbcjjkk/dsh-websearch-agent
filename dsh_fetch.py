@@ -65,16 +65,17 @@ def is_blocked_host(url):
     return any(k in host for k in BLOCKED_HOST_KEYWORDS)
 
 
-def build_opener():
+def build_opener(use_proxy=True):
     handlers = []
-    try:
-        import socket
-        host, port = PROXY.split("//", 1)[1].split(":")
-        conn = socket.create_connection((host, int(port)), timeout=2)
-        conn.close()
-        handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
-    except Exception:
-        pass
+    if use_proxy:
+        try:
+            import socket
+            host, port = PROXY.split("//", 1)[1].split(":")
+            conn = socket.create_connection((host, int(port)), timeout=2)
+            conn.close()
+            handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+        except Exception:
+            pass
     return urllib.request.build_opener(*handlers)
 
 
@@ -102,14 +103,14 @@ def to_text(page):
     return page.strip()
 
 
-def request(url, timeout=REQUEST_TIMEOUT):
+def request(url, timeout=REQUEST_TIMEOUT, use_proxy=True):
     req = urllib.request.Request(url, headers={
         "User-Agent": random.choice(UAS),
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept": "text/html,application/xhtml+xml,application/pdf,*/*",
         "Accept-Encoding": "identity",
     })
-    opener = build_opener()
+    opener = build_opener(use_proxy=use_proxy)
     resp = opener.open(req, timeout=timeout)
     body = resp.read(2 * 1024 * 1024)
     return resp.getcode(), resp.geturl(), resp.headers.get("Content-Type", ""), body
@@ -132,7 +133,20 @@ def fetch_any(url, timeout=REQUEST_TIMEOUT):
         ctype = headers.get("Content-Type", "") if headers else ""
         return exc.code, (exc.geturl() or url), ctype, body, str(exc)
     except Exception as exc:                                       # noqa: BLE001
-        return 0, url, "", b"", str(exc)
+        # 代理偶发 SSL/连接错误（如部分港交所/政府域名）时，立即改直连再试一次。
+        try:
+            status, final, ctype, body = request(url, timeout=timeout, use_proxy=False)
+            return status, final, ctype, body, ""
+        except urllib.error.HTTPError as exc2:
+            try:
+                body = exc2.read(2 * 1024 * 1024)
+            except Exception:                                      # noqa: BLE001
+                body = b""
+            headers = getattr(exc2, "headers", None)
+            ctype = headers.get("Content-Type", "") if headers else ""
+            return exc2.code, (exc2.geturl() or url), ctype, body, str(exc2)
+        except Exception as exc2:                                  # noqa: BLE001
+            return 0, url, "", b"", "%s；直连也失败：%s" % (exc, exc2)
 
 
 def looks_blocked(text):
@@ -207,8 +221,9 @@ def focus_excerpts(text, focus, limit):
             if not block or key in seen:
                 continue
             seen.add(key)
-            rank = 0 if len(line.strip()) < 80 else 1
-            hits.append((-score, rank, idx, block))
+            # 命中行里数字越多越可能是财务表格行（如同时含 Q2/H1 多列），优先给模型看。
+            num_bonus = min(len(re.findall(r"\d[\d,.]*", line)), 6)
+            hits.append((-score, -num_bonus, idx, block))
     hits.sort()
     out, total = [], 0
     for _neg, _rank, _idx, line in hits:
@@ -258,12 +273,17 @@ def main():
                 with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as tmp:
                     tmp.write(raw)
                     tmp.flush()
-                    out = subprocess.run(["pdftotext", "-q", tmp.name, "-"],
-                                         capture_output=True, timeout=6).stdout
+                    out = subprocess.run(["pdftotext", "-q", "-layout", tmp.name, "-"],
+                                         capture_output=True, timeout=12).stdout
                 body = out.decode("utf-8", "replace")
                 body = re.sub(r"[ \t]+", " ", body)
                 body = re.sub(r"\n\s*\n+", "\n", body).strip()
                 if body:
+                    if focus and len(body) > limit:
+                        hits = focus_excerpts(body, focus, limit)
+                        if hits:
+                            print("【PDF 内命中「%s」的段落】\n%s" % (focus, hits))
+                            return 0
                     print(body[:limit])
                     return 0
             except Exception as exc:                               # noqa: BLE001

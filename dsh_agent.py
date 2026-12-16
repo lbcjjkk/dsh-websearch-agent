@@ -31,8 +31,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # --------------------------------------------------------------------------
 # 参数
 # --------------------------------------------------------------------------
-MAX_ROUNDS = int(os.environ.get("AGENT_MAX_ROUNDS", "6"))          # 最多几轮模型决策
-DEADLINE_SECONDS = float(os.environ.get("AGENT_DEADLINE", "52"))  # 单题总时间预算
+MAX_ROUNDS = int(os.environ.get("AGENT_MAX_ROUNDS", "8"))          # 最多几轮模型决策
+DEADLINE_SECONDS = float(os.environ.get("AGENT_DEADLINE", "52"))  # 单题总时间预算（兼顾 60s 预检）
 CALL_TIMEOUT = float(os.environ.get("AGENT_CALL_TIMEOUT", "22"))  # 单次模型调用超时
 PLAN_TOKENS = int(os.environ.get("AGENT_PLAN_TOKENS", "640"))     # 决策轮输出上限
 ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "720")) # 作答轮输出上限
@@ -95,6 +95,8 @@ def parse_args(argv):
             key, i = a.split("=", 1)[1], i + 1
             continue
         if a in ("--model",) and nxt is not None:
+            global MODEL
+            MODEL = nxt
             i += 2
             continue
         if a in ("prompt", "--prompt", "-p") and nxt is not None:
@@ -347,22 +349,24 @@ def read_attachments(prompt, baseurl, key):
         if ocr_text:
             notes.append("图片%d 识别文字：%s" % (idx, ocr_text))
             events.append(("ocr", {"source": "image%d" % idx}, ocr_text))
-        # OCR 无字或文字极少 → 多模态模型直接读图
-        if len(ocr_text) < 6 and time_left() > 10:
+        # 有图就读图（即使 OCR 抓到少量文字，计数/颜色/图表等视觉信息仍需多模态确认）
+        if time_left() > 14:
             try:
                 mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-                parts = [{"type": "text", "text": "看图回答题目。只输出：1) 图中与题目有关的文字或数字；"
-                                                  "2) 一句可用于网页搜索的关键词（空格分隔）。\n题目："
-                                                  + compact(MD_LINK_RE.sub("", prompt), 200)},
+                # 不要附带整道复杂题目：模型会陷入长推理把 max_tokens 耗尽，content 变空。
+                ask = "观察图片，输出图中物体、数量、文字和搜索词。"
+                parts = [{"type": "text", "text": ask},
                          {"type": "image_url",
                           "image_url": {"url": "data:%s;base64,%s"
                                                % (mime, base64.b64encode(raw).decode())}}]
                 msg, _ = chat(baseurl, key, [{"role": "user", "content": parts}],
-                              max_tokens=220, timeout=max(4.0, min(12.0, DEADLINE_SECONDS - (time.time() - START_TS) - 8)))
-                vtext = compact(msg.get("content") or "", 240)
+                              max_tokens=600, timeout=max(6.0, min(16.0, DEADLINE_SECONDS - (time.time() - START_TS) - 8)))
+                vtext = compact(msg.get("content") or "", 900)
                 if vtext:
                     notes.append("图片%d 视觉结果：%s" % (idx, vtext))
                     events.append(("image_read", {"source": "image%d" % idx}, vtext))
+                else:
+                    log("视觉读图返回空（reasoning 可能耗尽 max_tokens）")
             except Exception as exc:                               # noqa: BLE001
                 log("视觉读图失败：%s" % exc)
         log("附件%d 处理 %.1fs：%s" % (idx, time.time() - t0, notes[-1] if notes else "-"))
@@ -405,15 +409,18 @@ def scrub_keys(text, key):
 # --------------------------------------------------------------------------
 SYSTEM_PROMPT = (
     "你是联网搜索助手：先用工具查资料，再直接回答用户的问题。\n"
-    "1. 需要外部信息时调用 web_search，query 只写 2-6 个关键词（主体 + 属性），不要写整句问句。\n"
-    "2. 第一轮搜索没有直接答案时，换一组关键词再搜（加「公告/数据/提出者/当事人」等限定词，或去掉修饰词）；摘要不够就 web_fetch 读 1-2 个最相关的链接，长文/财报/公告在 focus 里填要找的关键词（如「上市开支」）定位段落。\n"
-    "2b. 查公司财报/公告/统计数据时，记得再用英文词组搜一轮（如「公司名 + financial results / interim results + 关键词」），优先抓官方新闻稿或公告原文，用 focus 找数字所在行。\n"
-    "2c. 查知乎用户的数据（如回答总数）：先搜「姓名 知乎」，工具会自动识别结果里的知乎公开主页/英文 ID 并附带【知乎公开接口】行；有该行就直接采用并立刻作答，不必再抓主页（网页版常 403）；数据集里的历史条数不是当前回答数。\n"
-    "2d. 网络热梗/新名词问「最早提出者/创始人」：用题干原词和引号里的口号各搜一次；没有结果就换个说法（如「喝大水」→「大水理论」）加「提出者/当事人」再搜；标题带「提出者发声」「记者采访」的报道要点开原文读（常写明姓名、年龄、学校/学历），若不同来源人名冲突，以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
+    "1. 需要外部信息时调用 web_search，query 只写 2-6 个关键词（主体 + 属性），不要写整句问句；纯中文搜索效果差或结果是无关新闻时，改用英文关键词或加官网名再搜。\n"
+    "2. 第一轮搜索没有直接答案时，换一组关键词再搜（加「公告/数据/提出者/当事人/official」等限定词，或去掉修饰词）；摘要不够就 web_fetch 读 1-2 个最相关的链接，长文/财报/公告在 focus 里填要找的关键词定位段落。\n"
+    "2b. 查公司财报/公告/统计数据时，记得再用英文词组搜一轮（公司名 + financial results / interim results + 指标），优先抓官方新闻稿或公告原文（PDF 也能解析，可用 focus 定位英文指标名找表格行）；若搜索摘要只有四舍五入的整数约数而题目要具体数值，必须打开公告原文核对多列对照表格里的精确数（保留小数/千分位），不要拿新闻约数代替；也不要用其他季度/全年数字自行加减推算题目所问的数值。\n"
+    "2c. 查知乎用户公开数据（如回答数）：先搜「姓名 知乎」，工具识别到主页或英文 ID 会自动附带【知乎公开接口】行；有该行就直接采用并作答，不必再抓网页版（常 403）；历史数据集的条数不是当前计数。\n"
+    "2d. 网络热梗/新名词问「最早提出者/创始人」：用题干原词和引号里的口号各搜一次；没有结果就换同义说法（如更短的口号名）加「提出者/当事人/采访」再搜；标题带「提出者发声」「记者采访」的报道要点开原文读（常写明姓名、年龄、学校/学历），若不同来源冲突以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
+    "2e. 人物/奖项/体育/科技/学术等国际话题：用英文关键词再补搜一轮，优先看官网或权威媒体；中文搜索结果被同名赛事/旧闻干扰时，加年份和机构名限定。\n"
+    "2f. 题目要求查官网文档或标准且编号已给出时，可直接按常见地址规则尝试打开原文（例如 RFC 文档为 rfc-editor.org/rfc/rfc<编号>.txt），再用 focus 定位题目指定的条目编号或关键词。\n"
     "3. 找到能回答问题的信息后立刻停止用工具，直接输出最终答案，不要再核实。\n"
-    "4. 最终答案：第一句给出结论；题目有几问就按顺序逐项答全，用「；」分隔；数字带单位；"
+    "4. 最终答案：第一句给出结论；题目有几问就按顺序逐项答全，用「；」分隔；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；"
     "问遗产/名录类必须写全项目名称、四位年份、编号、古籍完整书名（含篇名）；"
-    "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；不要写分析过程，不用 Markdown，不超过 200 字。\n"
+    "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；"
+    "只回答题目所问，不确定或题目没问的时间/金额/人名细节不要额外补充；外国人名、机构名、奖项名用「中文译名（英文原名）」格式，避免译名差异；不要写分析过程，不用 Markdown，不超过 260 字。\n"
     "5. 材料没有直接写出答案时，结合你已有的知识给出最可能的答案，不要拒绝回答。"
 )
 
@@ -517,7 +524,7 @@ def main():
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % tool_calls_used),
                              "content": result})
         # 工具调用次数上限：到达后强制进入作答轮
-        if tool_calls_used >= 6:
+        if tool_calls_used >= 8:
             want_answer = True
             if time_left() > 4:
                 try:
