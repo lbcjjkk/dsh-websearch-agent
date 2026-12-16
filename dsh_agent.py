@@ -139,13 +139,15 @@ def model_opener():
 USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
 
 
-def chat(baseurl, key, messages, tools=None, max_tokens=400, timeout=20.0):
+def chat(baseurl, key, messages, tools=None, max_tokens=400, timeout=20.0, extra=None):
     """一次非流式 chat/completions；返回 (message_dict, usage_dict)。"""
     body = {"model": MODEL, "messages": messages, "stream": False,
             "temperature": 0, "max_tokens": max_tokens}
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
+    if extra:
+        body.update(extra)
     req = urllib.request.Request(baseurl.rstrip("/") + "/chat/completions",
                                  data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                  method="POST")
@@ -359,9 +361,19 @@ def read_attachments(prompt, baseurl, key):
                          {"type": "image_url",
                           "image_url": {"url": "data:%s;base64,%s"
                                                % (mime, base64.b64encode(raw).decode())}}]
-                msg, _ = chat(baseurl, key, [{"role": "user", "content": parts}],
-                              max_tokens=600, timeout=max(6.0, min(16.0, DEADLINE_SECONDS - (time.time() - START_TS) - 8)))
-                vtext = compact(msg.get("content") or "", 900)
+                vtext = ""
+                try:
+                    msg, _ = chat(baseurl, key, [{"role": "user", "content": parts}],
+                                  max_tokens=700, timeout=max(6.0, min(16.0, DEADLINE_SECONDS - (time.time() - START_TS) - 8)),
+                                  extra={"thinking": {"type": "disabled"}})
+                    vtext = compact(msg.get("content") or "", 900)
+                except Exception as exc:                           # noqa: BLE001
+                    log("视觉读图（关闭思考）失败：%s" % exc)
+                if not vtext and time_left() > 8:
+                    log("视觉读图内容为空，放宽输出上限重试")
+                    msg, _ = chat(baseurl, key, [{"role": "user", "content": parts}],
+                                  max_tokens=1400, timeout=max(6.0, min(16.0, DEADLINE_SECONDS - (time.time() - START_TS) - 6)))
+                    vtext = compact(msg.get("content") or "", 900)
                 if vtext:
                     notes.append("图片%d 视觉结果：%s" % (idx, vtext))
                     events.append(("image_read", {"source": "image%d" % idx}, vtext))
