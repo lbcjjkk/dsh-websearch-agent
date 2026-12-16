@@ -149,8 +149,22 @@ def chat(baseurl, key, messages, tools=None, max_tokens=400, timeout=20.0):
                                  method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + key)
-    with model_opener().open(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8", "replace"))
+    payload = None
+    for attempt in range(2):
+        try:
+            with model_opener().open(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in (500, 502, 503, 504) and attempt == 0:
+                time.sleep(1.2)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise
     usage = payload.get("usage") or {}
     for k in USAGE:
         if k != "calls":
@@ -196,7 +210,25 @@ def tool_web_search(query, budget_s):
             lines.append("   %s" % compact(row.get("snippet"), SEARCH_SNIPPET))
         if row.get("url"):
             lines.append("   %s" % row.get("url"))
-    return "\n".join(lines)[:1400]
+    # 结果里出现知乎用户线索（主页链接或「知乎用户 @名 (token)」）时，顺手用公开接口补一行实时计数。
+    extra = []
+    seen_tokens = set()
+    for row in rows[:8]:
+        blob = " ".join(str(row.get(k) or "") for k in ("title", "snippet", "url"))
+        tokens = set(re.findall(r"zhihu\.com/people/([A-Za-z0-9_.\-]+)", blob))
+        if "知乎" in blob:
+            tokens.update(re.findall(r"[（(]([A-Za-z][A-Za-z0-9_.\-]{2,})[）)]", blob))
+        for tok in tokens:
+            if tok.lower() in seen_tokens or tok.lower() in ("http", "https"):
+                continue
+            seen_tokens.add(tok.lower())
+            info = _zhihu_member("https://www.zhihu.com/people/" + tok)
+            if info and "失败" not in info:
+                extra.append("【知乎公开接口】" + info)
+                break
+        if extra:
+            break
+    return "\n".join(extra + lines)[:1400]
 
 
 def _zhihu_member(url):
@@ -376,9 +408,11 @@ SYSTEM_PROMPT = (
     "1. 需要外部信息时调用 web_search，query 只写 2-6 个关键词（主体 + 属性），不要写整句问句。\n"
     "2. 第一轮搜索没有直接答案时，换一组关键词再搜（加「公告/数据/提出者/当事人」等限定词，或去掉修饰词）；摘要不够就 web_fetch 读 1-2 个最相关的链接，长文/财报/公告在 focus 里填要找的关键词（如「上市开支」）定位段落。\n"
     "2b. 查公司财报/公告/统计数据时，记得再用英文词组搜一轮（如「公司名 + financial results / interim results + 关键词」），优先抓官方新闻稿或公告原文，用 focus 找数字所在行。\n"
+    "2c. 查知乎用户的数据（如回答总数）：先搜「姓名 知乎」，结果里常带出该用户的 url_token（如 @xxx / 数据集署名），再 web_fetch https://www.zhihu.com/people/<url_token> 读取公开计数；数据集里的历史条数不是当前回答数，必须以接口返回的当前计数作答。\n"
+    "2d. 网络热梗/新名词问「最早提出者/创始人」：用题干原词和引号里的口号各搜一次；没有结果就换个说法（如「喝大水」→「大水理论」）加「提出者/当事人」再搜；标题带「提出者发声」「记者采访」的报道要点开原文读（常写明姓名、年龄、学校/学历），若不同来源人名冲突，以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
     "3. 找到能回答问题的信息后立刻停止用工具，直接输出最终答案，不要再核实。\n"
     "4. 最终答案：第一句给出结论；题目有几问就按顺序逐项答全，用「；」分隔；数字带单位；"
-    "问学历/学位用标准层级「本科（学士）」「硕士」「博士」；不要写分析过程，不用 Markdown，不超过 200 字。\n"
+    "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；不要写分析过程，不用 Markdown，不超过 200 字。\n"
     "5. 材料没有直接写出答案时，结合你已有的知识给出最可能的答案，不要拒绝回答。"
 )
 

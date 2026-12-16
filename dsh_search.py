@@ -64,7 +64,9 @@ def build_opener(route="auto"):
     handlers = []
     if route == "proxy":
         handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
-    else:
+    elif route == "direct":
+        handlers.append(urllib.request.ProxyHandler({}))      # 显式禁用环境变量里的代理
+    elif route == "auto":
         try:
             host, port = PROXY.split("//", 1)[1].split(":")
             s = socket.create_connection((host, int(port)), timeout=PROXY_PROBE_TIMEOUT)
@@ -347,10 +349,135 @@ def bing_news(opener, query, timeout):
     return out
 
 
-# 通道 → (处理函数, 线路)。DDG 固定走代理：本机直连 000、代理才 202，两条线路不能混。
+GH_QUOTA = "/tmp/dsh_bench_logs/github_quota.json"
+GH_PER_MINUTE = int(os.environ.get("DSH_GITHUB_PER_MIN") or 8)
+
+
+def _gh_allow():
+    """GitHub 匿名搜索限流 10 次/分钟；跨进程用文件记录最近 60s 的调用次数。"""
+    now = time.time()
+    try:
+        with open(GH_QUOTA, "r") as fh:
+            stamps = json.load(fh)
+        stamps = [float(t) for t in stamps if now - float(t) < 60]
+    except Exception:                                              # noqa: BLE001
+        stamps = []
+    if len(stamps) >= GH_PER_MINUTE:
+        return False
+    stamps.append(now)
+    try:
+        os.makedirs(os.path.dirname(GH_QUOTA), exist_ok=True)
+        with open(GH_QUOTA, "w") as fh:
+            json.dump(stamps, fh)
+    except Exception:                                              # noqa: BLE001
+        pass
+    return True
+
+
+def _github_web(opener, query, timeout):
+    """GitHub 网页版仓库搜索（不占 API 配额）：解析页面内嵌的 react-app JSON。"""
+    url = "https://github.com/search?" + urllib.parse.urlencode(
+        {"q": query, "type": "repositories"})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+        "Accept-Encoding": "identity",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    })
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return []
+            page = resp.read().decode("utf-8", "replace")
+    except Exception:                                              # noqa: BLE001
+        return []
+    m = re.search(r'<script[^>]*data-target="react-app\.embeddedData"[^>]*>(.*?)</script>',
+                  page, re.S)
+    if not m:
+        return []
+    try:
+        results = json.loads(m.group(1)).get("payload", {}).get("blackbirdSearchRoute", {}).get("results", [])
+    except Exception:                                              # noqa: BLE001
+        return []
+    rows = []
+    for item in results[:MAX_PER_CHANNEL]:
+        full = (item.get("hl_name") or "").strip()
+        desc = re.sub(r"<[^>]+>", "", item.get("hl_trunc_description") or "")
+        desc = clean(html.unescape(desc))
+        if not full or len(desc) < 4:
+            continue
+        rows.append({"channel": "github",
+                     "title": "%s：%s" % (full, desc),
+                     "url": "https://github.com/" + full,
+                     "time": "",
+                     "snippet": desc,
+                     "source": "github.com",
+                     "fetchable": True})
+    return rows
+
+
+def github_search(opener, query, timeout):
+    """GitHub 仓库检索：技术/数据集类长尾事实常出现在 README/描述里。
+
+    GitHub 搜索会把查询词全部当作必含词，加一个修饰词就可能 0 条；
+    所以 0 条时用「前 2 个词」放宽重试一次。
+    """
+    if not CJK_RE.search(query):
+        return []
+
+    def _query(q):
+        if not _gh_allow():
+            return []
+        url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode(
+            {"q": q, "per_page": MAX_PER_CHANNEL})
+        status, body = fetch(opener, url, timeout)
+        if status != 200 or not body:
+            return []
+        try:
+            data = json.loads(body)
+        except Exception:                                          # noqa: BLE001
+            return []
+        # GitHub 的模糊匹配会召回毫不相关的仓库：只保留标题/描述里真的出现了查询词的。
+        terms = [t.strip().lower() for t in re.split(r"[\s,，]+", q) if len(t.strip()) >= 2]
+        if not terms:
+            terms = [q.strip().lower()]
+        rows = []
+        for item in (data.get("items") or [])[:MAX_PER_CHANNEL]:
+            full = (item.get("full_name") or "").strip()
+            desc = clean(item.get("description") or "")
+            title = "%s：%s" % (full, desc) if desc else full
+            if not item.get("html_url") or len(title) < 6:
+                continue
+            blob = (title or "").lower()
+            if not any(t in blob for t in terms):
+                continue
+            rows.append({"channel": "github",
+                         "title": title,
+                         "url": item.get("html_url"),
+                         "time": "",                 # 不参与时间排序，避免挤掉带日期的新闻
+                         "snippet": desc,
+                         "source": "api.github.com",
+                         "fetchable": True})
+        return rows
+
+    rows = _query(query)
+    if not rows:
+        terms = query.split()
+        if len(terms) > 2:
+            rows = _query(" ".join(terms[:2]))
+    if not rows:
+        rows = _github_web(opener, query, timeout)
+        if not rows and len(query.split()) > 2:
+            rows = _github_web(opener, " ".join(query.split()[:2]), timeout)
+    return rows
+
+
+# 通道 → (处理函数, 线路)。
+# DDG 固定走代理：本机直连 000、代理才 202；360 固定走直连：代理 IP 被反爬拦成 302。
 CHANNELS = (("google-news", google_news, "auto"),
             ("bing-news", bing_news, "auto"),
-            ("360-web", news360, "auto"),
+            ("360-web", news360, "direct"),
+            ("github", github_search, "auto"),
             ("ddg", ddg_html, "proxy"))
 
 

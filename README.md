@@ -26,17 +26,17 @@
   页面正文默认只截 1000 字，且用 `focus` 做段内检索，不用把整篇财报塞进上下文；
 - **省时间**：搜索多通道并发（总闸门 7s，慢通道到点即丢），抓取 6s 直连超时后走 Jina 兜底，
   整题总预算 52s（平台单题限时 180s）；
-- **稳定性**：模型偶尔把工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；
+- **稳定性**：模型网关偶发 502/503 时自动退避重试一次；工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；
   输出前对 key 做脱敏。
 
-真实评测 `websearch-bench@v1`（5 题）：5/5 提交成功，总 **约 3.4 万 Token / 74 s**（单题平均 ~15 s）。
+真实评测 `websearch-bench@v1`（5 题）：5/5 提交成功，单轮总 **约 3.4 万–4.2 万 Token / 75–120 s**（单题平均 ~15–25 s）。
 
 ## 2. 文件说明
 
 | 文件 | 作用 |
 | --- | --- |
 | `dsh_agent.py` | Agent 主程序：参数解析、模型调用、ReAct 工具循环、trace 与 `<hb_result>` 输出、附件 OCR |
-| `dsh_search.py` | 多通道搜索：Google News RSS / Bing News / 360 搜索 / DuckDuckGo HTML 并发，去重后返回标题/摘要/时间/URL |
+| `dsh_search.py` | 多通道搜索：Google News RSS / Bing News / 360 搜索 / GitHub 仓库（API + 网页兜底）/ DuckDuckGo HTML 并发，去重后返回标题/摘要/时间/URL |
 | `dsh_fetch.py` | 网页抓取：去导航噪声、正文截断、`focus` 段落内检索、PDF 解析、Jina Reader 兜底 |
 | `dsh_ocr.py` | 附件图片 OCR |
 | `cli.py` | 终端交互式命令行入口（调用 `dsh_agent.py`） |
@@ -80,8 +80,12 @@ python3 dsh_fetch.py "https://www.prnewswire.com/.../xxx.html" 1000 "上市开�
 
 ### web_search(query)
 
-四个通道并发请求，统一做反爬/噪声过滤与 URL 还原（360 的 `data-mdurl`、DDG 的 `uddg`），
-按 URL 去重并按时间排序，返回前 5 条纯文本结果。搜索词太偏时可能返回 0 条，Agent 会自动换词重搜。
+五个通道并发请求（Google News / Bing News / 360 / GitHub / DuckDuckGo），统一做反爬/噪声过滤与 URL 还原（360 的 `data-mdurl`、DDG 的 `uddg`），
+按 URL 去重并按时间排序，返回前 5 条纯文本结果。搜索词太偏时 Agent 会自动换词重搜。
+
+- GitHub 仓库搜索先走公开 API（带每进程 8 次/分钟限流与放宽重试），被限流或无结果时自动回退到 GitHub 网页版内嵌 JSON 解析；
+- 当结果里出现知乎主页 token（`zhihu.com/people/<token>`）或「知乎用户 …（英文 ID）」时，自动附带移动端公开接口读取的回答数/文章数/关注者/获赞数；
+- 搜索引擎返回空页/限流页时自动跳过该通道，不影响其余通道。
 
 ### web_fetch(url, focus?)
 
