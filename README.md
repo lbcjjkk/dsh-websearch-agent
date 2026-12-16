@@ -88,6 +88,14 @@ python3 selftest.py my_questions.jsonl   # 自定义题库（JSONL：question / 
 python3 cli.py
 ```
 
+也可以装一个 `ai` 快捷命令，之后在任意目录输入 `ai` 直接打开聊天界面：
+
+```bash
+printf '#!/bin/sh\nexec python3 "%s/cli.py" "$@"\n' "$(pwd)" > /usr/local/bin/ai
+chmod +x /usr/local/bin/ai
+ai
+```
+
 直接在终端进入聊天式界面：`YOU` / `DSH AGENT` 气泡框、联网搜索加载动画、回答后显示
 `web_search × N · web_fetch × M · 用时` 统计。支持 `/help`、`/clear`、`/status`、`/exit`。
 
