@@ -1,47 +1,77 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""检索工具：Google News RSS（带日期新闻） + Bing 网页结果的双通道检索。
+"""检索工具：三通道并发（Google News 英文 / 360 搜索中文 / DuckDuckGo HTML）。
 
-代理通过环境变量注入，不硬编码任何地址：
-    export PROXY_URL="http://127.0.0.1:7897"   # 可选，留空则直连
+限时答题场景的取舍：
+  * 三个通道同时发，谁先回来算谁的，慢通道到点直接丢，不拖整题；
+  * URL 一律还原成真实站点 —— 360 读 data-mdurl，DDG 解 uddg 参数，
+    绝不把「/link?url=…」这种跳转串交给模型（模型打不开，还占字符）；
+  * 时间只认真解析出来的绝对日期，解析不到就留空 —— 绝不拿「当前时间」冒充发布时间；
+  * DDG 遇到 202 或 0 条即熔断 120s：那是被限流了，重试只会把整题拖死。
 
 用法：
-    python3 dsh_search.py "查询词"            # 新闻 + 网页（默认）
-    python3 dsh_search.py --news "查询词"     # 只查新闻
-    python3 dsh_search.py --web  "查询词"     # 只查网页
-
-输出为纯文本：标题 / 来源 / 时间 / 链接，便于直接阅读。
+    python3 /root/dsh_search.py "查询词"           # 三通道并发
+    python3 /root/dsh_search.py --news "查询词"    # 同义写法，留给老调用方
 """
 import html
+import json
 import os
 import re
 import socket
 import sys
+import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-PROXY = os.getenv("PROXY_URL", "").strip()
+PROXY = "http://127.0.0.1:7897"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
-MAX_NEWS = 6
-MAX_WEB = 4
+
+# 超时不再写死在调用点：默认值保留，环境变量可覆盖（调试/评测机不必改代码）。
+REQUEST_TIMEOUT = float(os.environ.get("DSH_SEARCH_TIMEOUT") or 6)
+TOTAL_DEADLINE = float(os.environ.get("DSH_SEARCH_TOTAL") or 7)
+PROXY_PROBE_TIMEOUT = float(os.environ.get("DSH_PROXY_PROBE") or 1.5)
+MAX_PER_CHANNEL = int(os.environ.get("DSH_SEARCH_PER_CHANNEL") or 3)
+MAX_READ_BYTES = 400 * 1024
+
+# DDG 熔断状态写文件而不是进程内变量：每道题都是新进程，120s 必须跨题生效。
+DDG_BREAKER = "/tmp/dsh_bench_logs/ddg_breaker.json"
+DDG_COOLDOWN = 120.0
+# 这些域名出现即「不是搜索结果」：360 的导航、视频站、必应入口，以及它自己的跳转串。
+NOISE_HOSTS = ("hao.360.com", "360kan.com", "bing.com", "so.com/link")
+
 TAG_RE = re.compile(r"<[^>]{1,300}>")
 SPACE_RE = re.compile(r"\s+")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 只认「2026-12-10 / 2026年12月10日」这种绝对日期；「3 小时前」一律算解析不出来。
+DATE_RE = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})")
+CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})")
+# Google News 的 pubDate 是 RFC 822（Thu, 10 Dec 2026 08:30:00 GMT）。
+RFC_RE = re.compile(r"(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2})")
+MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+          "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
 
-def build_opener():
-    """设置了 PROXY_URL 且端口探通时走代理，否则一律直连（不阻塞、不报错）。"""
+def build_opener(route="auto"):
+    """能走代理就走代理，代理不通立刻退回直连（探测本身也不许拖时间）。
+
+    route="proxy" 表示只走代理、绝不退回直连：DDG 的两种失败必须分清——
+    直连没路由是 000（假阴性，白等一次超时），代理被反爬拦是 202（真结论，
+    交给熔断器记住）。混着走只会让 000 把 202 盖掉，永远学不到教训。
+    """
     handlers = []
-    if PROXY:
+    if route == "proxy":
+        handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+    else:
         try:
-            parsed = urllib.parse.urlsplit(PROXY if "//" in PROXY else "//" + PROXY)
-            host = parsed.hostname or ""
-            port = parsed.port or 8080
-            with socket.create_connection((host, port), timeout=2):
-                handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+            host, port = PROXY.split("//", 1)[1].split(":")
+            s = socket.create_connection((host, int(port)), timeout=PROXY_PROBE_TIMEOUT)
+            s.close()
+            handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
         except Exception:
-            handlers = []
+            pass
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = [("User-Agent", UA),
                          ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")]
@@ -54,98 +84,336 @@ def clean(text):
     return SPACE_RE.sub(" ", text).strip()
 
 
-def fetch(opener, url, timeout=12):
-    with opener.open(url, timeout=timeout) as resp:
-        raw = resp.read(800 * 1024)
+def fetch(opener, url, timeout=None):
+    """单次 GET：返回 (状态码, 文本)。网络错误记 0，由调用方决定要不要熔断。"""
+    budget = min(timeout if timeout is not None else REQUEST_TIMEOUT, REQUEST_TIMEOUT)
+    if budget <= 0.3:
+        return 0, ""
+    try:
+        with opener.open(url, timeout=budget) as resp:
+            raw = resp.read(MAX_READ_BYTES)
+            status = resp.getcode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""                     # 403/429 这类，正文没用，别浪费解析
+    except Exception:                           # noqa: BLE001
+        return 0, ""
     for enc in ("utf-8", "gb18030"):
         try:
-            return raw.decode(enc)
+            return status, raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", "replace")
+    return status, raw.decode("utf-8", "replace")
 
 
-def google_news(opener, query):
-    """Google News RSS：不受 JS 限制，标题+来源+时间通常是可直接引用的事实。"""
-    zh = bool(CJK_RE.search(query))
-    loc = {"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"} if zh else \
-          {"hl": "en-US", "gl": "US", "ceid": "US:en"}
-    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(dict(q=query, **loc))
-    xml = fetch(opener, url)
-    out = []
-    for item in re.findall(r"<item>(.*?)</item>", xml, re.S)[:MAX_NEWS]:
-        title = clean(re.search(r"<title>(.*?)</title>", item, re.S).group(1)) if \
-            re.search(r"<title>(.*?)</title>", item, re.S) else ""
-        date = re.search(r"<pubDate>(.*?)</pubDate>", item, re.S)
-        src = re.search(r"<source[^>]*>(.*?)</source>", item, re.S)
-        link = re.search(r"<link>(.*?)</link>", item, re.S)
-        if not title or title.endswith("- Google News"):
-            continue
-        out.append((title, src.group(1) if src else "",
-                    date.group(1) if date else "", link.group(1) if link else ""))
+def parse_time(text):
+    """从一段文本里抠绝对日期，抠不到返回空串（禁止用当前时间兜底）。"""
+    match = DATE_RE.search(text or "")
+    if not match:
+        return ""
+    year, month, day = (int(g) for g in match.groups())
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return ""
+    out = "%04d-%02d-%02d" % (year, month, day)
+    clock = CLOCK_RE.search((text or "")[match.end():match.end() + 16])
+    if clock and int(clock.group(1)) < 24 and int(clock.group(2)) < 60:
+        out += " %02d:%s" % (int(clock.group(1)), clock.group(2))
     return out
 
 
-def bing_web(opener, query):
-    url = "https://cn.bing.com/search?" + urllib.parse.urlencode(
-        {"q": query, "setlang": "zh-CN", "ensearch": "0"})
-    page = fetch(opener, url)
+def rfc822_time(raw):
+    """Google News 的 pubDate → YYYY-MM-DD HH:MM（GMT）；解析失败留空。"""
+    match = RFC_RE.search(raw or "")
+    if not match:
+        return ""
+    day, mon, year, hour, minute = match.groups()
+    month = MONTHS.get(mon.lower())
+    if not month:
+        return ""
+    return "%s-%02d-%02d %s:%s" % (year, month, int(day), hour, minute)
+
+
+def unwrap_ddg(href):
+    """DDG 的结果链接是 //duckduckgo.com/l/?uddg=<编码后的真实地址>，取出真实地址。"""
+    href = html.unescape(href or "")
+    if "uddg=" not in href:
+        return href
+    try:
+        query = urllib.parse.urlsplit(href if "//" in href else "//" + href).query
+        target = (urllib.parse.parse_qs(query).get("uddg") or [""])[0]
+        return urllib.parse.unquote(target) or href
+    except Exception:                                              # noqa: BLE001
+        return href
+
+
+def breaker_state():
+    try:
+        with open(DDG_BREAKER, "r", encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:                                              # noqa: BLE001
+        return {}
+
+
+def on_cooldown(name):
+    """还在熔断窗口里就整条通道跳过：不重试、不白等 6 秒。"""
+    return time.time() < float(breaker_state().get(name) or 0)
+
+
+def trip(name, reason):
+    """记一次熔断：DDG_COOLDOWN 秒内不再碰这个通道。"""
+    state = breaker_state()
+    state[name] = time.time() + DDG_COOLDOWN
+    try:
+        os.makedirs(os.path.dirname(DDG_BREAKER), exist_ok=True)
+        with open(DDG_BREAKER, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+    except Exception:                                              # noqa: BLE001
+        pass
+    print("[通道熔断] %s：%s（%ds 内不再尝试）"
+          % (name, reason, int(DDG_COOLDOWN)), file=sys.stderr)
+
+
+def google_news(opener, query, timeout):
+    """Google News RSS：只做英文区。中文查询直接返回空，交给 360 新闻。"""
+    if CJK_RE.search(query):
+        return []
+    loc = {"hl": "en-US", "gl": "US", "ceid": "US:en"}
+    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(dict(q=query, **loc))
+    status, xml = fetch(opener, url, timeout)
+    if status != 200 or not xml:
+        return []
     out = []
-    for chunk in page.split('class="b_algo"')[1:]:
-        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', chunk, re.S)
-        if not m:
+    for item in re.findall(r"<item>(.*?)</item>", xml, re.S)[:MAX_PER_CHANNEL]:
+        title = re.search(r"<title>(.*?)</title>", item, re.S)
+        date = re.search(r"<pubDate>(.*?)</pubDate>", item, re.S)
+        source = re.search(r'<source url="([^"]+)"', item)
+        title = clean(title.group(1)) if title else ""
+        if not title or title.endswith("- Google News"):
             continue
-        snip = re.search(r"<p[^>]*>(.*?)</p>", chunk, re.S)
-        out.append((clean(m.group(2)), clean(snip.group(1)) if snip else "",
-                    html.unescape(m.group(1))))
-        if len(out) >= MAX_WEB:
+        # 文章链接是 news.google.com 的跳转串，模型打不开；真实站点取 <source url=…>。
+        # fetchable=False：这个 URL 只作展示，正文一律改用标题去 360 二次检索，
+        # 否则 C 块会去抓 theguardian.com 首页，白烧 3 秒换回一堆导航栏。
+        out.append({"channel": "google-news",
+                    "title": title,
+                    "url": html.unescape(source.group(1)) if source else "",
+                    "time": rfc822_time(date.group(1) if date else ""),
+                    "source": "news.google.com",
+                    "fetchable": False})
+    return out
+
+
+def is_real_result(url, title):
+    """剔掉导航/站内跳转：标题太短、或落回 360 自家域名的不算搜索结果。"""
+    if len(title) < 6:
+        return False
+    low = (url or "").lower()
+    return not any(bad in low for bad in NOISE_HOSTS)
+
+
+def news360(opener, query, timeout):
+    """360 搜索（中文题主力通道）：新闻条目混在综合结果里，地址藏在 data-mdurl。
+
+    原计划用 news.so.com/ns 的新闻列表，但那个端点在本机返回的是 JS 骨架屏，
+    静态 HTML 里一条结果都没有（data-mdurl 只有右侧导航那一个），已合并到
+    www.so.com/s —— 同一批新闻条目，服务端渲染，日期就贴在标题后面。
+    href 全是 /link?m=… 跳转串，真实站点只在 data-mdurl 里，不能拿 href 交差。
+    www.so.com 被验证码拦截时，自动改走移动端 m.so.com（结构不同，另写解析）。
+    """
+    if not CJK_RE.search(query):
+        return []
+    url = "https://www.so.com/s?" + urllib.parse.urlencode({"q": query, "ie": "utf-8"})
+    status, page = fetch(opener, url, timeout)
+    out = []
+    if status == 200 and page and "访问异常页面" not in page and "验证码" not in page[:3000]:
+        for match in re.finditer(r'<a[^>]+data-mdurl="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+            if len(out) >= MAX_PER_CHANNEL:
+                break
+            real = html.unescape(match.group(1))
+            title = clean(match.group(2))
+            if not is_real_result(real, title):
+                continue
+            # 发布时间就贴在标题后面一小段里（res-desc 的 gray 前缀）；抠不到留空。
+            tail = page[match.end():match.end() + 260]
+            out.append({"channel": "360-web",
+                        "title": title,
+                        "url": real,
+                        "time": parse_time(tail),
+                        "source": "so.com",
+                        "fetchable": True})
+    if out:
+        return out
+    return m_news360(opener, query, max(1.5, timeout))
+
+
+def m_news360(opener, query, timeout):
+    """360 移动端结果页 m.so.com：每张结果卡带 data-pcurl 真地址 + 标题 + 摘要。"""
+    url = "https://m.so.com/s?" + urllib.parse.urlencode({"q": query})
+    status, page = fetch(opener, url, timeout)
+    if status != 200 or not page or "访问异常页面" in page[:3000]:
+        return []
+    starts = [m.start() for m in re.finditer(r'<div[^>]+class="[^"]*\bg-card\b[^"]*res-list', page)]
+    out = []
+    for i, pos in enumerate(starts):
+        if len(out) >= MAX_PER_CHANNEL:
             break
+        block = page[pos:starts[i + 1] if i + 1 < len(starts) else pos + 6000]
+        um = re.search(r'data-pcurl="([^"]+)"', block)
+        tm = re.search(r'<h3[^>]*class="[^"]*res-title[^"]*"[^>]*>(.*?)</h3>', block, re.S)
+        if not um or not tm:
+            continue
+        real = html.unescape(um.group(1)).strip()
+        title = clean(tm.group(1))
+        if not real.startswith("http") or len(title) < 4:
+            continue
+        sm = re.search(r'<p[^>]*class="[^"]*\bsummary\b[^"]*"[^>]*>(.*?)</p>', block, re.S)
+        snippet = clean(html.unescape(sm.group(1))) if sm else ""
+        timem = re.search(r"<time[^>]*>(.*?)</time>", block, re.S)
+        out.append({"channel": "360-web",
+                    "title": title,
+                    "url": real,
+                    "time": parse_time((timem.group(1) if timem else "") + " "),
+                    "snippet": snippet if len(snippet) >= 8 else "",
+                    "source": "m.so.com",
+                    "fetchable": True})
+    return out
+
+
+def ddg_html(opener, query, timeout):
+    """DuckDuckGo HTML 版：不限语言。202 或 0 条即熔断 120s，不重试。"""
+    if on_cooldown("ddg"):
+        return []
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+    status, page = fetch(opener, url, timeout)
+    if status == 202:
+        trip("ddg", "HTTP 202 限流")
+        return []
+    out = []
+    if status == 200 and page:
+        for match in re.finditer(
+                r'<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+            if len(out) >= MAX_PER_CHANNEL:
+                break
+            title = clean(match.group(2))
+            if len(title) < 4:
+                continue
+            out.append({"channel": "ddg",
+                        "title": title,
+                        "url": unwrap_ddg(match.group(1)),
+                        "time": "",            # HTML 版没有发布时间，不猜
+                        "source": "duckduckgo.com",
+                        "fetchable": True})
+    if not out:
+        trip("ddg", "0 条结果")
+    return out
+
+
+def bing_news(opener, query, timeout):
+    """Bing 资讯 RSS：中英文都出结果，description 就是摘要，链接里带着真实文章地址。
+
+    英文题只有 Google News 时常常只拿到 3 条干标题（没有摘要、链接还是跳转串），
+    正文抓不到、日期也无从谈起；Bing 资讯补上这条「带摘要 + 真地址」的通道。
+    """
+    url = "https://www.bing.com/news/search?" + urllib.parse.urlencode(
+        {"q": query, "format": "RSS"})
+    status, page = fetch(opener, url, timeout)
+    if status != 200 or not page:
+        return []
+    out = []
+    cap = MAX_PER_CHANNEL + 3
+    for item in re.findall(r"<item>(.*?)</item>", page, re.S):
+        if len(out) >= cap:
+            break
+        title = re.search(r"<title>(.*?)</title>", item, re.S)
+        link = re.search(r"<link>(.*?)</link>", item, re.S)
+        desc = re.search(r"<description>(.*?)</description>", item, re.S)
+        date = re.search(r"<pubDate>(.*?)</pubDate>", item, re.S)
+        title = clean(title.group(1)) if title else ""
+        if not title:
+            continue
+        real = html.unescape(link.group(1)) if link else ""
+        # apiclick 跳转串里 url= 参数才是真文章地址；解开后直接可抓。
+        target = urllib.parse.parse_qs(urllib.parse.urlparse(real).query).get("url") or []
+        if target:
+            real = target[0]
+        snippet = clean(html.unescape(desc.group(1))) if desc else ""
+        if len(snippet) < 8:
+            snippet = ""
+        out.append({"channel": "bing-news",
+                    "title": title,
+                    "url": real,
+                    "time": rfc822_time(date.group(1) if date else ""),
+                    "snippet": snippet,
+                    "source": "bing.com/news",
+                    "fetchable": bool(real.startswith("http"))})
+    return out
+
+
+# 通道 → (处理函数, 线路)。DDG 固定走代理：本机直连 000、代理才 202，两条线路不能混。
+CHANNELS = (("google-news", google_news, "auto"),
+            ("bing-news", bing_news, "auto"),
+            ("360-web", news360, "auto"),
+            ("ddg", ddg_html, "proxy"))
+
+
+def run_channels(opener, query):
+    """三通道并发：每个通道拿一份自己的超时，慢的那个到点就被丢下。"""
+    started = time.time()
+    results, threads = {}, []
+    for name, func, route in CHANNELS:
+        def work(channel=name, handler=func, channel_route=route):
+            left = TOTAL_DEADLINE - (time.time() - started)
+            if left <= 0.5:
+                results[channel] = []
+                return
+            # 只走代理的通道自己建 opener，绝不退回直连（否则 000 会盖掉 202）。
+            channel_opener = opener if channel_route == "auto" else build_opener(route=channel_route)
+            results[channel] = handler(channel_opener, query, min(REQUEST_TIMEOUT, left))
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        threads.append(thread)
+    cutoff = started + TOTAL_DEADLINE
+    for thread in threads:
+        thread.join(max(0.0, cutoff - time.time()))
+    rows = []
+    for name, _handler, _route in CHANNELS:
+        rows.extend(results.get(name) or [])
+    return rows
+
+
+def dedup(rows):
+    """同一个真实地址只留一条（三通道常撞同一篇），带时间的排前面。"""
+    seen, out = set(), []
+    for row in rows:
+        key = (row.get("url") or row.get("title") or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: (r.get("time") or ""), reverse=True)
     return out
 
 
 def main(argv):
-    mode = "both"
-    args = [a for a in argv]
+    args = list(argv)
     if args and args[0] in ("--news", "--web", "--both"):
-        mode = args[0][2:]
+        if args[0] != "--news":
+            print("[提示] %s 已下线，统一走三通道并发。" % args[0], file=sys.stderr)
         args = args[1:]
     if not args:
-        print("用法: python3 dsh_search.py [--news|--web] <查询词>", file=sys.stderr)
+        print("用法: python3 /root/dsh_search.py [--news] <查询词>", file=sys.stderr)
         return 2
     query = " ".join(args).strip()
     opener = build_opener()
-    news, web = [], []
-
-    if mode in ("news", "both"):
-        try:
-            news = google_news(opener, query)
-        except Exception as exc:                                  # noqa: BLE001
-            news = []
-            print("[新闻检索失败: %s]" % exc)
-        if news:
-            print("【新闻报道】")
-            for i, (title, src, date, link) in enumerate(news, 1):
-                print("%d. %s" % (i, title))
-                print("   来源: %s   时间: %s" % (src or "-", date or "-"))
-                if mode == "news" and link:
-                    print("   链接: %s" % link)
-            print()
-
-    if mode in ("web", "both"):
-        try:
-            web = bing_web(opener, query)
-        except Exception as exc:                                  # noqa: BLE001
-            web = []
-            print("[网页检索失败: %s]" % exc)
-        if web:
-            print("【网页结果】")
-            for i, (title, snip, link) in enumerate(web, 1):
-                print("%d. %s\n   URL: %s" % (i, title, link))
-                if snip:
-                    print("   摘要: %s" % snip[:200])
-
-    if not news and not web:
+    rows = dedup(run_channels(opener, query))
+    if not rows:
         print("检索无结果（查询词：%s）" % query)
+        return 0
+    print("【检索结果】%s" % query)
+    for i, row in enumerate(rows, 1):
+        print("%d. %s" % (i, row["title"]))
+        print("   channel: %s   time: %s   fetchable: %s   url: %s"
+              % (row["channel"], row["time"] or "-",
+                 "yes" if row.get("fetchable") else "no", row["url"] or "-"))
+    print()
     return 0
 
 

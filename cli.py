@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
-RUNNER = os.path.join(AGENT_DIR, "my_dsh_runner.py")
+RUNNER = os.path.join(AGENT_DIR, "dsh_agent.py")
 RESULT_RE = re.compile(r"<hb_result>(.*?)</hb_result>", re.S)
 
 BANNER = """

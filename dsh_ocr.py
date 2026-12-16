@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""附件图片 / PDF 的文字提取工具（模型无法直接读图时使用）。
-
-依赖（可选，仅识图时需要）：
-    pip install rapidocr_onnxruntime
+"""附件图片 / PDF 的文字提取兜底工具（评测环境里模型不能读图时用）。
 
 用法：
-    python3 dsh_ocr.py <文件路径> [...]
-
-如果 OCR 依赖装在非默认目录，可用环境变量指定：
-    export OCR_LIBS_DIR="/opt/ocr-libs"
+    PYTHONPATH=/tmp/dsh_bench_libs python3 /root/dsh_ocr.py <文件路径> [...]
+输出：每行一段识别到的文字，按阅读顺序。
 """
-import os
 import sys
 
-OCR_LIBS_DIR = os.getenv("OCR_LIBS_DIR", "").strip()
-if OCR_LIBS_DIR and os.path.isdir(OCR_LIBS_DIR):
-    sys.path.insert(0, OCR_LIBS_DIR)
+sys.path.insert(0, "/tmp/dsh_bench_libs")
 
 
 def main(paths):
     if not paths:
-        print("用法: python3 dsh_ocr.py <图片文件>", file=sys.stderr)
+        print("用法: python3 /root/dsh_ocr.py <图片文件>", file=sys.stderr)
         return 2
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except ImportError:
-        print("未安装 OCR 依赖，请先执行: pip install rapidocr_onnxruntime",
-              file=sys.stderr)
-        return 3
+    from rapidocr_onnxruntime import RapidOCR
 
     engine = RapidOCR()
     for path in paths:
