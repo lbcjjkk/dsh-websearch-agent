@@ -32,7 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 参数
 # --------------------------------------------------------------------------
 MAX_ROUNDS = int(os.environ.get("AGENT_MAX_ROUNDS", "16"))         # 最多几轮模型决策
-DEADLINE_SECONDS = float(os.environ.get("AGENT_DEADLINE", "52"))  # 单题总时间预算（兼顾 60s 预检）
+DEADLINE_SECONDS = float(os.environ.get("AGENT_DEADLINE", "168"))  # 单题时间预算；正式题限时 180s，图片预检在 main 里自动降到 52s
 CALL_TIMEOUT = float(os.environ.get("AGENT_CALL_TIMEOUT", "22"))  # 单次模型调用超时
 PLAN_TOKENS = int(os.environ.get("AGENT_PLAN_TOKENS", "640"))     # 决策轮输出上限
 ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "1100")) # 作答轮输出上限（推理模型会先耗 reasoning tokens）
@@ -871,8 +871,10 @@ SYSTEM_PROMPT = (
 
 
 def main():
-    global _LOG_FILE, CURRENT_PROMPT, RUN_BASEURL, RUN_KEY
+    global _LOG_FILE, CURRENT_PROMPT, RUN_BASEURL, RUN_KEY, DEADLINE_SECONDS
     baseurl, key, prompt = parse_args(sys.argv[1:])
+    if not os.environ.get("AGENT_DEADLINE"):
+        DEADLINE_SECONDS = 52.0 if MD_LINK_RE.search(prompt) else 168.0
     CURRENT_PROMPT, RUN_BASEURL, RUN_KEY = prompt, baseurl, key
     os.makedirs(LOG_DIR, exist_ok=True)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-%d" % os.getpid()
@@ -950,10 +952,10 @@ def main():
             if content and (usage.get("_finish_reason") == "length") and time_left() > 9:
                 try:
                     msg2, usage2 = chat(baseurl, key,
-                                        messages + [{"role": "user", "content": "请直接输出完整最终答案（纯文本，不超过 260 字）。"}],
+                                        messages + [{"role": "user", "content": "请直接输出完整最终答案（纯文本，不超过 260 字）。注意：工具不可用，禁止输出任何工具调用语法或 DSML 标签。"}],
                                         tools=None, max_tokens=ANSWER_TOKENS,
                                         timeout=max(4.0, min(CALL_TIMEOUT, time_left() - 2)))
-                    c2 = (msg2.get("content") or "").strip()
+                    c2 = strip_tool_markup((msg2.get("content") or "").strip())
                     if c2 and not looks_like_tool_markup(c2):
                         content = c2
                         usage = usage2
@@ -1001,7 +1003,7 @@ def main():
                 log("模型给出最终答案（%d 字）" % len(answer))
                 break
             # 出现了原始工具调用标记（模型没走标准 tool_calls），当作无效输出催一次
-            messages.append({"role": "user", "content": "请直接给出最终答案（纯文本，不要输出任何工具调用标记）。"})
+            messages.append({"role": "user", "content": "请直接给出最终答案（纯文本，不要输出任何工具调用标记或 DSML）。"})
             continue
 
         trace.add(1, "assistant", compact(content, 500) if content else "")
@@ -1065,10 +1067,10 @@ def main():
             if time_left() > 4:
                 try:
                     msg2, _ = chat(baseurl, key,
-                                   messages + [{"role": "user", "content": "工具调用已用完，请直接输出最终答案。"}],
+                                   messages + [{"role": "user", "content": "工具调用已用完，请直接输出最终答案（纯文本）。注意：工具不可用，禁止输出任何工具调用语法或 DSML 标签。"}],
                                    tools=None, max_tokens=ANSWER_TOKENS,
                                    timeout=max(4.0, min(CALL_TIMEOUT, time_left() - 2)))
-                    c2 = (msg2.get("content") or "").strip()
+                    c2 = strip_tool_markup((msg2.get("content") or "").strip())
                     if c2 and not looks_like_tool_markup(c2):
                         answer = c2
                         trace.add(1, "assistant", compact(answer, 2000))
@@ -1079,18 +1081,22 @@ def main():
                     break
 
     if not answer.strip():
-        # 兜底：还剩下时间就无工具作答一次；否则给最小非空答复
-        if time_left() > 5:
+        # 兜底：还有时间就无工具作答；模型若误输出 DSML 工具调用，再强令纯文本重答一次。
+        for _try in range(2):
+            if time_left() <= 5:
+                break
             try:
                 msg, _ = chat(baseurl, key,
-                              messages + [{"role": "user", "content": "请根据以上信息直接给出最终答案。"}],
+                              messages + [{"role": "user", "content": "请根据以上信息直接给出最终答案（纯文本）。注意：工具不可用，禁止输出任何工具调用语法或 DSML 标签。"}],
                               tools=None, max_tokens=ANSWER_TOKENS,
                               timeout=max(4.0, min(CALL_TIMEOUT, time_left() - 2)))
-                answer = (msg.get("content") or "").strip()
-                if looks_like_tool_markup(answer):
-                    answer = ""
-            except Exception as exc:                               # noqa: BLE001
+                cand = strip_tool_markup((msg.get("content") or "").strip())
+                if cand and not looks_like_tool_markup(cand):
+                    answer = cand
+                    break
+            except Exception as exc:                           # noqa: BLE001
                 log("兜底作答失败：%s" % exc)
+                break
         if not answer.strip():
             answer = "暂未获得可靠结果，无法给出确定答案。"
         trace.add(1, "assistant", compact(answer, 2000))
@@ -1106,6 +1112,17 @@ def looks_like_tool_markup(text):
     """模型偶尔把工具调用语法原样写进正文（DSML / <|tool_call|> 等），不能当答案。"""
     t = text or ""
     return any(mark in t for mark in ("DSML", "<｜", "<|", "tool_call>", "<tool>"))
+
+
+def strip_tool_markup(text):
+    """去掉误输出的 DSML/工具调用标签，保留夹在其中的正常文字。"""
+    t = text or ""
+    if not looks_like_tool_markup(t):
+        return t.strip()
+    t = re.sub(r"</?[｜|][^>]*>", " ", t)
+    t = re.sub(r"</?tool[^>]*>", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
 
 
 def finish(answer, trace, trace_path, key):
