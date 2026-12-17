@@ -12,8 +12,8 @@
    │
    └─ ReAct 循环（最多 12 轮 / 12 次工具调用 / 52 s 预算）
         ├─ 模型决策：直接作答，或调用工具
-        ├─ web_search(query)            ← 多通道并发检索，结果去重后回填
-        ├─ web_fetch(url, focus?)       ← 打开原文；focus 可在长文里定位相关段落
+        ├─ web_search(query)            ← Firecrawl 主力 + 多通道并发检索
+        ├─ web_fetch(url, focus?)       ← Firecrawl 提取原文；长文 focus 定位段落
         └─ 预算用尽 → 强制纯文本作答（即使模型想继续调工具）
    │
    └─ 输出 answer.txt + trace.jsonl，并在 stdout 打印 <hb_result>{...}</hb_result>
@@ -22,10 +22,11 @@
 关键设计：
 
 - **模型自主决策**：没有任何题目标题/答案的硬编码，换一套题同样工作；
+- **不只停留在搜索摘要**：搜索只给线索；Agent 会强制自己至少用 `web_fetch` 打开最相关原文核对，若模型仍想直接作答，先提醒一次，必要时自动抓取搜索结果原文回填；
+- **Firecrawl 主力**：`web_search` 优先用 Firecrawl Search（真实链接 + 抓取友好摘要），`web_fetch` 对普通网页优先用 Firecrawl Scrape 提取主内容（渲染 JS、去导航、抗反爬），失败再自动回退本地抓取 / pdftotext / Jina Reader；Key 从 `FIRECRAWL_API_KEY` 或 `~/.firecrawl_key`、`/root/.firecrawl_key` 读取，绝不进仓库；
 - **省 Token**：每次搜索只回填前 5 条结果的标题 + 150 字摘要 + 链接（约 1.7k 字符），
-  页面正文默认只截 1000 字，且用 `focus` 做段内检索，不用把整篇财报塞进上下文；
-- **省时间**：六个搜索通道并发（总闸门 7s，慢通道到点即丢），抓取 6s 直连超时后走 Jina 兜底，
-  整题总预算 52s（平台单题限时 180s）；
+  页面正文默认抓 1800 字并用 `focus` 做段内检索，不把整篇长文塞进上下文；
+- **省时间**：搜索通道并发（总闸门 7s，慢通道到点即丢），Firecrawl 抓取单页超时 11s，整题总预算 52s（平台单题限时 180s）；
 - **稳定性**：模型网关偶发 502/503 或超时时自动退避重试一次；工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；
   输出前对 key 做脱敏；`--model` 参数会覆盖默认模型名；
 - **多模态**：图片先用 OCR，再调用多模态模型提取「物体/数量/文字/搜索词」，并补充抄录图表、表格、坐标轴、图例与数据标签；
@@ -40,9 +41,10 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `dsh_agent.py` | Agent 主程序：参数解析、模型调用、ReAct 工具循环、trace 与 `<hb_result>` 输出、附件 OCR |
-| `dsh_search.py` | 多通道搜索：Google News（中英）/ Bing News / 360 搜索 / Wikipedia API / DuckDuckGo Lite / GitHub 并发，去重后按通道轮询混排返回标题/摘要/URL |
-| `dsh_fetch.py` | 网页抓取：去导航噪声、正文截断、`focus` 段落内检索、PDF 解析（12MB）、Jina Reader 兜底 |
+| `dsh_agent.py` | Agent 主程序：参数解析、模型调用、ReAct 工具循环、原文核对强制机制、trace 与 `<hb_result>` 输出、附件 OCR |
+| `dsh_firecrawl.py` | Firecrawl 客户端：Search + Scrape（Markdown 转正文），支持 API Key / 本地密钥文件 / 自建地址 |
+| `dsh_search.py` | 多通道搜索：Firecrawl Search 主力 + Google News（中英）/ Bing News / 360 搜索 / Wikipedia API / DuckDuckGo Lite / GitHub 并发，去重混排返回标题/摘要/URL |
+| `dsh_fetch.py` | 网页抓取：Firecrawl Scrape 优先、本地直连/Jina 兜底、正文截断、`focus` 段落内检索、PDF 解析（12MB） |
 | `dsh_ocr.py` | 附件图片 OCR |
 | `selftest.py` | 离线自测脚本：逐题调用 Agent、校验关键词、统计每题耗时（支持图片附件） |
 | `selftest_questions.jsonl` | 13 道加难自测题（时政/体育/学术/统计/协议/图片/PDF 财报/多跳），也可换成自己的题库 |
@@ -67,8 +69,10 @@ stdout 会输出一对 `<hb_result>...</hb_result>`，其中 JSON 含：
 
 可选环境变量：`AGENT_MODEL`（默认 `deepseek-flash`）、`AGENT_DEADLINE`（默认 52s）、
 `AGENT_MAX_ROUNDS`（默认 12）、`AGENT_PLAN_TOKENS`（默认 640）、`AGENT_ANSWER_TOKENS`（默认 720）、
-`AGENT_SEARCH_TOP`（默认 5）、`AGENT_SNIPPET`（默认 150）、`AGENT_FETCH_CHARS`（默认 1000）、
+`AGENT_SEARCH_TOP`（默认 5）、`AGENT_SNIPPET`（默认 150）、`AGENT_FETCH_CHARS`（默认 1800）、
 `AGENT_LOG_DIR`（默认 `/tmp/dsh_agent_logs`）。
+Firecrawl 凭据：`FIRECRAWL_API_KEY` 环境变量，或写到 `/root/.firecrawl_key` / `~/.firecrawl_key`；
+可选 `FIRECRAWL_API_URL` 指向自建实例。
 
 ### 本地加难自测
 
@@ -135,10 +139,10 @@ python3 dsh_fetch.py "https://www.prnewswire.com/.../xxx.html" 1000 "上市开�
 
 ### web_search(query)
 
-六个通道并发请求（Google News / Bing News / 360 中文搜索 / Wikipedia API / DuckDuckGo Lite / GitHub），统一做反爬/噪声过滤与 URL 还原（360 的 `data-mdurl`、DDG 的 `uddg`），
-按 URL 去重并按通道轮询混排，返回前 5 条纯文本结果；这样既保留新闻时效，也不会让同一站点刷屏。搜索词太偏时 Agent 会自动换词重搜。
+Firecrawl Search 作为主力，和 Google News / Bing News / 360 中文搜索 / Wikipedia API / DuckDuckGo Lite / GitHub 并发，统一做反爬/噪声过滤与 URL 还原（360 的 `data-mdurl`、DDG 的 `uddg`），
+按 URL 去重并混排（Firecrawl 前两条优先，其余按通道轮询），返回前 5 条纯文本结果；这样既保留新闻时效，也不会让同一站点刷屏。搜索词太偏时 Agent 会自动换词重搜。
 
-- 中文查询也能走 Google News 中文区；DuckDuckGo Lite 作为中英文通用网页检索主力，补足 360 静默限流时的空缺；
+- 中文查询也能走 Google News 中文区；DuckDuckGo Lite 作为中英文通用网页检索补位，补足 360 静默限流时的空缺；
 - Wikipedia API 对人物/奖项/历史/地理类事实提供高信噪比线索，并在请求头里单独使用合规 UA 避免 429；
 - GitHub 仓库搜索先走公开 API（带每进程 8 次/分钟限流与放宽重试），被限流或无结果时自动回退到 GitHub 网页版内嵌 JSON 解析；
 - 当结果里出现知乎主页 token（`zhihu.com/people/<token>`）或「知乎用户 …（英文 ID）」时，自动附带移动端公开接口读取的回答数/文章数/关注者/获赞数；
@@ -146,11 +150,13 @@ python3 dsh_fetch.py "https://www.prnewswire.com/.../xxx.html" 1000 "上市开�
 
 ### web_fetch(url, focus?)
 
-- 代理抓取（6s 超时）；网络层失败或遇到 403/429/451/502/503 时自动改直连短超时重试，仍失败则 Jina Reader 兜底；
+- 普通网页优先用 Firecrawl Scrape 提取主内容（`onlyMainContent`，自动处理 JS 页面、反爬与广告噪声），返回正文前 1800 字；失败时回退本地代理直连（6s）和 Jina Reader；
+- PDF 直链优先本地下载 + `pdftotext -layout`（保留表格列），失败再用 Firecrawl 解析；
+- 网络层失败或遇到 403/429/451/502/503 时本地路径自动改直连短超时重试，仍失败则 Jina Reader 兜底；
 - `strip_boilerplate()` 跳过页头导航：找到第一处连续出现多条长行的位置作为正文起点；
 - 传入 `focus` 时在**整页正文**里找包含关键词的行（多词命中、数字/表格行优先，并带相邻两行），
   适合在长文或财报 PDF 里定位深埋在表格中的精确数字；
-- PDF 用 `pdftotext -layout` 解析并保留表格列，同样支持 `focus`；
+- 工具层强制原文核对：搜索后还没成功读过原文就想作答时，先要求调用 `web_fetch`；仍不读会自动抓取搜索结果第一名原文回填后再作答；
 - 知乎个人主页走移动端公开 API 读取回答数/关注数。
 
 ## 5. 协议与轨迹

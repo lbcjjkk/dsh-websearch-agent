@@ -38,7 +38,7 @@ PLAN_TOKENS = int(os.environ.get("AGENT_PLAN_TOKENS", "640"))     # 决策轮输
 ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "720")) # 作答轮输出上限
 SEARCH_TOP = int(os.environ.get("AGENT_SEARCH_TOP", "5"))         # 每次搜索保留条数
 SEARCH_SNIPPET = int(os.environ.get("AGENT_SNIPPET", "150"))      # 摘要截断
-FETCH_CHARS = int(os.environ.get("AGENT_FETCH_CHARS", "1000"))     # 抓取正文截断
+FETCH_CHARS = int(os.environ.get("AGENT_FETCH_CHARS", "1800"))     # 抓取正文截断（原文核对）
 MODEL = os.environ.get("AGENT_MODEL", "deepseek-flash")
 LOG_DIR = os.environ.get("AGENT_LOG_DIR", "/tmp/dsh_agent_logs")
 
@@ -197,23 +197,92 @@ def tool_web_search(query, budget_s):
     query = (query or "").strip()
     if not query:
         return "错误：query 为空"
+    t0 = time.time()
     try:
         searcher = _load_module("dsh_search", "dsh_search.py")
         searcher.TOTAL_DEADLINE = max(2.0, min(7.0, budget_s))
         searcher.REQUEST_TIMEOUT = max(2.0, min(5.0, budget_s))
-        rows = searcher.run_channels(searcher.build_opener(), query)
+        opener = searcher.build_opener()
+        rows = searcher.run_channels(opener, query)
         rows = searcher.dedup(rows)
     except Exception as exc:                                       # noqa: BLE001
         return "搜索失败：%s" % exc
     if not rows:
         return "没有搜到结果，请换一组更短的关键词。"
-    lines = []
-    for i, row in enumerate(rows[:SEARCH_TOP], 1):
-        lines.append("%d. %s" % (i, compact(row.get("title") or "", 70)))
-        if row.get("snippet"):
-            lines.append("   %s" % compact(row.get("snippet"), SEARCH_SNIPPET))
-        if row.get("url"):
-            lines.append("   %s" % row.get("url"))
+    # 来源/提出者类问题：从主结果里提取与题干有重合的概念词，轻量补充查词条/采访线索。
+    hint = ""
+    if re.search(r"(提出者|谁提出|谁最早|最早提出|谁说的|创始人|起源|来源|出处|发明者)", query):
+        blob = " ".join((r.get("title") or "") + " " + (r.get("snippet") or "") for r in rows[:10])
+        concepts = []
+        for pat in (r'[“"「『]([^”"」』]{2,12}(?:理论|学说|定律|效应|梗|流派|主义))[”"」』]',
+                    r"([\u4e00-\u9fff]{2}理论)"):
+            for term in re.findall(pat, blob):
+                term = term.strip()
+                if 2 <= len(term) <= 12 and term != "大理论" and term not in concepts:
+                    concepts.append(term)
+        concept, best_len, best_pos = "", 0, 10 ** 9
+        for term in concepts:
+            stem = term[:-2] if term.endswith("理论") else term
+            run_len, run_pos = 0, 10 ** 9
+            for i in range(len(stem)):
+                for j in range(len(query)):
+                    k = 0
+                    while (i + k < len(stem) and j + k < len(query)
+                           and stem[i + k] == query[j + k]):
+                        k += 1
+                    if k >= 2 and (k > run_len or (k == run_len and j < run_pos)):
+                        run_len, run_pos = k, j
+            if run_len >= 2 and (run_len > best_len or
+                                 (run_len == best_len and run_pos < best_pos)):
+                concept, best_len, best_pos = term, run_len, run_pos
+        if concept:
+            aux_query = "%s 提出者 百度百科" % concept
+            left = budget_s - (time.time() - t0)
+            aux_top = []
+            if left >= 1.2:
+                try:
+                    aux_rows = searcher.run_aux(opener, aux_query, min(2.4, left))
+                    scored = []
+                    for row in aux_rows:
+                        if "zhihu.com" in (row.get("url") or "").lower():
+                            continue
+                        sn = row.get("snippet") or ""
+                        ti = row.get("title") or ""
+                        score = 0
+                        if concept in (ti + " " + sn) or concept[:2] in (ti + " " + sn):
+                            score += 3
+                        if any(k in sn for k in ("提出者", "创始人", "来源", "出自",
+                                                 "采访", "当事人", "记者")):
+                            score += 2
+                        if any(k in ti for k in ("提出者", "发声", "来源", "创始人",
+                                                 "谁", "采访")):
+                            score += 1
+                        scored.append((-score, row))
+                    scored.sort(key=lambda item: item[0])
+                    aux_top = [row for _, row in scored[:2]]
+                except Exception:                                  # noqa: BLE001
+                    aux_top = []
+            if aux_top:
+                merged, seen = [], set()
+                for row in aux_top + rows:
+                    key = (row.get("url") or row.get("title") or "").strip().lower()
+                    if key and key not in seen:
+                        seen.add(key)
+                        merged.append(row)
+                rows = merged
+                hint = ("【检索提示】识别到概念词「%s」，已自动补充搜索「%s」的前两条线索；"
+                        "优先打开带提出者/采访/来源的原文核对，不要只查某个子概念推广者。"
+                        % (concept, aux_query))
+            elif "百度百科" not in query:
+                hint = ("【检索提示】识别到概念词「%s」。下一步搜「%s」，"
+                        "打开词条/采访原文核对来源，别只查某个子概念推广者。"
+                        % (concept, aux_query))
+            else:
+                hint = ("【检索提示】打开词条/采访原文核对「%s」的提出者及题目所问属性，"
+                        "别把子概念推广者当成整体提出者。" % concept)
+        elif "百度百科" not in query:
+            hint = ("【检索提示】问的是最早提出者/来源：建议用「核心概念 提出者 百度百科」再搜，"
+                    "并打开带采访/来源的原文核对。")
     # 结果里出现知乎用户线索（主页链接或「知乎用户 @名 (token)」）时，顺手用公开接口补一行实时计数。
     extra = []
     seen_tokens = set()
@@ -232,7 +301,18 @@ def tool_web_search(query, budget_s):
                 break
         if extra:
             break
-    return "\n".join(extra + lines)[:1700]
+    # 知乎正文抓取已被封死，展示时排到后面，避免占用最宝贵的原文链接位置。
+    display_rows = [r for r in rows if "zhihu.com" not in (r.get("url") or "").lower()]
+    if len(display_rows) < SEARCH_TOP:
+        display_rows = rows
+    lines = []
+    for i, row in enumerate(display_rows[:SEARCH_TOP], 1):
+        lines.append("%d. %s" % (i, compact(row.get("title") or "", 70)))
+        if row.get("snippet"):
+            lines.append("   %s" % compact(row.get("snippet"), SEARCH_SNIPPET))
+        if row.get("url"):
+            lines.append("   %s" % row.get("url"))
+    return "\n".join(extra + ([hint] if hint else []) + lines)[:1900]
 
 
 def _zhihu_member(url):
@@ -259,7 +339,7 @@ def _zhihu_member(url):
 
 
 def tool_web_fetch(url, budget_s, focus=""):
-    """抓取网页正文（dsh_fetch 自带代理 + Jina 兜底）；focus 非空时在整页里找相关段落。"""
+    """抓取网页正文（dsh_fetch：Firecrawl 优先 + 本地抓取 + Jina 兜底）；focus 非空时找相关段落。"""
     url = (url or "").strip()
     if not url.startswith("http"):
         return "错误：url 必须以 http 开头"
@@ -269,36 +349,46 @@ def tool_web_fetch(url, budget_s, focus=""):
             return got
     env = dict(os.environ)
     env["DSH_FETCH_MAX_CHARS"] = str(max(FETCH_CHARS, 600))
-    env["DSH_FETCH_TIMEOUT"] = str(max(3.0, min(6.0, budget_s - 2)))
-    env["DSH_FETCH_TOTAL"] = str(max(4.0, min(9.0, budget_s)))
+    env["DSH_FETCH_TIMEOUT"] = str(max(3.0, min(6.0, budget_s - 4)))
+    env["DSH_FETCH_TOTAL"] = str(max(4.0, min(14.0, budget_s)))
+    env["DSH_FIRECRAWL_TIMEOUT"] = str(max(3.0, min(8.0, budget_s - 3)))
     cmd = [sys.executable, os.path.join(HERE, "dsh_fetch.py"), url, str(FETCH_CHARS)]
     focus = (focus or "").strip()
     if focus:
         cmd.append(focus[:60])
     try:
         out = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=max(3.0, budget_s), env=env).stdout
+            cmd, capture_output=True, text=True, timeout=max(4.0, budget_s + 1), env=env).stdout
     except Exception as exc:                                       # noqa: BLE001
         return "抓取失败：%s" % exc
-    out = compact(out, FETCH_CHARS + 60)
+    out = compact(out, FETCH_CHARS + 80)
     return out or "抓取失败：页面无正文"
 
 
 TOOLS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "网页搜索，返回若干条【标题 / 摘要 / 链接】。query 用 2-6 个关键词。",
+        "description": "网页搜索，仅返回线索【标题 / 短摘要 / 链接】。摘要不能作为最终依据，下一步必须用 web_fetch 打开最相关原文核对。query 用 2-6 个关键词。",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "搜索关键词，2-6 个词，空格分隔"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "web_fetch",
-        "description": "打开一个网页链接并返回正文节选，用于阅读搜索结果里最有希望的页面。长文章/财报可填 focus 关键词，直接返回整页中相关的段落。",
+        "description": "打开网页或 PDF 原文并返回正文节选（Firecrawl 提取主内容，避免只读搜索摘要）。长文章/财报可填 focus 关键词，直接返回整页中相关的段落。",
         "parameters": {"type": "object", "properties": {
-            "url": {"type": "string", "description": "要读取的完整 http(s) 链接"},
+            "url": {"type": "string", "description": "要读取的完整 http(s) 链接（来自搜索结果）"},
             "focus": {"type": "string", "description": "可选：要在页面里定位的关键词，如「上市开支」「提出者」，空格分隔多个"}},
             "required": ["url"]}}},
 ]
+
+
+def fetch_succeeded(result):
+    """web_fetch 是否真的拿到了正文（排除报错/拦截提示）。"""
+    text = (result or "").strip()
+    if len(text) < 60:
+        return False
+    bad = ("抓取失败", "错误：", "知乎主页抓取失败", "没有返回正文", "返回内容过短")
+    return not text.startswith(bad)
 
 
 def run_tool(name, args, budget_s):
@@ -430,17 +520,18 @@ SYSTEM_PROMPT = (
     "2. 第一轮搜索没有直接答案时，换一组关键词再搜（加「公告/数据/提出者/当事人/official」等限定词，或去掉修饰词）；摘要不够就 web_fetch 读 1-2 个最相关的链接，长文/财报/公告在 focus 里填要找的关键词定位段落。不同来源数字或说法冲突时，以官网、公告、标准、论文或权威媒体原文为准；注意区分同名对象、不同年份/季度和转载摘要。\n"
     "2b. 查公司财报/公告/统计数据时，记得再用英文词组搜一轮（公司名 + financial results / interim results + 指标），优先抓官方新闻稿或公告原文（PDF 也能解析，可用 focus 定位英文指标名找表格行）；若搜索摘要只有四舍五入的整数约数而题目要具体数值，必须打开公告原文核对多列对照表格里的精确数（保留小数/千分位），不要拿新闻约数代替；也不要用其他季度/全年数字自行加减推算题目所问的数值。题干直接给出公告/PDF/标准链接时，优先 web_fetch 原文并填 focus 定位，不要只看搜索摘要。\n"
     "2c. 查知乎用户公开数据（如回答数）：先搜「姓名 知乎」，工具识别到主页或英文 ID 会自动附带【知乎公开接口】行；有该行就直接采用并作答，不必再抓网页版（常 403）；历史数据集的条数不是当前计数。\n"
-    "2d. 网络热梗/新名词问「最早提出者/创始人」：用题干原词和引号里的口号各搜一次；没有结果就换同义说法（如更短的口号名）加「提出者/当事人/采访」再搜；标题带「提出者发声」「记者采访」的报道要点开原文读（常写明姓名、年龄、学校/学历），若不同来源冲突以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
-    "2e. 人物/奖项/体育/科技/学术等国际话题：用英文关键词再补搜一轮，优先看官网或权威媒体；中文搜索结果被同名赛事/旧闻干扰时，加年份和机构名限定。\n"
-    "2f. 题目要求查官网文档或标准且编号已给出时，可直接按常见地址规则尝试打开原文（例如 RFC 文档为 rfc-editor.org/rfc/rfc<编号>.txt），再用 focus 定位题目指定的条目编号或关键词。\n"
+    "2d. 网络热梗/新名词问「最早提出者/创始人/起源」：用题干原词和引号里的口号各搜一次；再把每个核心词拆出来单独搜（如「X理论 提出者」「X理论 提出者 百度百科」「口号 采访」），因为几个并列词可能分别由不同人提出。若结果只出现多个「X理论」概念而没点名整体提出者，工具会自动补充「X理论 提出者 百度百科」线索（看【检索提示】）；直接打开其中带提出者/采访/来源的原文核对，不要重复搜同一 query，也绝不要转去只查某个子概念推广者的学历；若文章提到多个人物，必须核对题干所问的完整口号/把几件事并列说出的当事人，绝不能把某个子概念的推广者当成整个热梗的提出者；只要查证到某人明确把题干中的并列口号/几个动作合在一起说出（采访/原视频/词条来源），就以该人作为主答，首句直接写「姓名，学历/题目所问属性」，不要把其他子概念的推广者写进主答或分散成多人并列；哪怕同时存在多个子概念推广者，只要有人被媒体/词条明确称为把并列动作合在一起说出的提出者，就必须以他为主答，不得答「没有单一提出者」；优先点开带「提出者」「记者采访」「当事人」的原文（常写明姓名、年龄、学校/学历），不同来源冲突以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
+    "2e. 人物/奖项/体育/科技/学术等国际话题：用英文关键词再补搜一轮，优先看官网或权威媒体；中文搜索结果被同名赛事/旧闻干扰时，加年份和机构名限定。诺贝尔奖/奖项贡献题：优先 Nobel 官方 press release，focus 用「motivation / citation / awarded for / 获奖理由」，答案要写出官方获奖理由中的核心专业术语与完整短语（不要只写学科名或自行概括）。\n"
+    "2f. 题目要求查官网文档或标准且编号已给出时，可直接按常见地址规则尝试打开原文（例如 RFC 文档为 rfc-editor.org/rfc/rfc<编号>.txt），再用 focus 定位题目指定的完整条目编号；纯文本 .txt 会直接读取原文，按原文标题作答，注意区分目录和正文中的同名编号。\n"
     "2g. 题目含图片时，先结合【附件识别结果】中的全部文字、数字、图表、坐标与物体计数；需要外部验证再搜索。\n"
-    "3. 关键年份、精确数字、人名和限定条件务必来自工具结果或原文；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"
-    "4. 最终答案：第一句给出结论；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；"
+    "2h. 搜索摘要只是线索，绝不能只看摘要就作答：凡涉及事实、数字、人物、日期、结论，都必须至少调用一次 web_fetch 打开最相关原文页面核对（工具会用 Firecrawl 提取正文，优先官方公告/标准/论文/权威媒体）；若打开失败就换搜索结果里的下一个链接，不要反复抓同一页。\n"
+    "3. 关键年份、精确数字、人名和限定条件务必来自 web_fetch 打开的原文或工具结果；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"
+    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
     "题目明确要求只返回日期/数字/选项/某种格式时，严格遵守，只输出该格式，不附加解释；"
     "问遗产/名录类必须写全项目名称、四位年份、编号、古籍完整书名（含篇名）；"
     "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；"
     "只回答题目所问，不确定或题目没问的时间/金额/人名细节不要额外补充；外国人名、机构名、奖项名用「中文译名（英文原名）」格式，避免译名差异；不要写分析过程，不用 Markdown，不超过 260 字。\n"
-    "5. 材料没有直接写出答案时，结合你已有的知识给出最可能的答案，不要拒绝回答。"
+    "5. 严禁只用「暂未获得可靠结果/无法给出确定答案」等拒答式兜底；工具或时间耗尽时，也必须基于已检索线索直接给出最可能的答案，首句写姓名/数值/结论；问并列口号的提出者时，已有媒体或词条明确指认整体提出者，就必须以该人为主答，不要因其他子概念有不同推广者就改答「没有单一提出者」。"
 )
 
 
@@ -483,6 +574,13 @@ def main():
 
     # 第 1 步：工具调用循环
     tool_calls_used = 0
+    search_calls = 0
+    fetch_attempts = 0
+    fetch_ok_count = 0
+    last_search_urls = []
+    nudged_no_search = 0
+    nudged_no_fetch = 0
+    auto_fetched = False
     for rnd in range(MAX_ROUNDS):
         left = time_left()
         if left < 4:
@@ -512,6 +610,41 @@ def main():
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
             if content and not looks_like_tool_markup(content):
+                left_now = time_left()
+                can_force = (rnd < MAX_ROUNDS - 1) and left_now > 12
+                # 防“凭记忆直答”：还没检索过就要求先搜索。
+                if can_force and search_calls == 0 and fetch_ok_count == 0 and nudged_no_search < 1:
+                    nudged_no_search += 1
+                    log("模型未检索即作答，要求先 web_search")
+                    messages.append({"role": "user", "content": "不要凭记忆直接作答，请先调用 web_search 查证。"})
+                    continue
+                # 防“只看搜索摘要作答”：搜索过但还没成功读过原文，先提醒；仍不读则自动抓一篇原文回填。
+                if can_force and search_calls > 0 and fetch_ok_count == 0:
+                    if nudged_no_fetch < 1:
+                        nudged_no_fetch += 1
+                        log("仅搜索摘要未读原文，要求 web_fetch")
+                        messages.append({
+                            "role": "user",
+                            "content": "你现在只看到了搜索摘要，不能直接作答。请从搜索结果中选最相关的链接调用 web_fetch（可加 focus 关键词）打开原文核对，再给出最终答案。",
+                        })
+                        continue
+                    if not auto_fetched and last_search_urls:
+                        auto_fetched = True
+                        url = last_search_urls[0]
+                        log("模型仍未读原文，自动抓取 %s" % url)
+                        auto_budget = max(4.0, min(11.0, left_now - 10.0))
+                        res = tool_web_fetch(url, auto_budget)
+                        fetch_attempts += 1
+                        if fetch_succeeded(res):
+                            fetch_ok_count += 1
+                        trace.add(1, "tool", "", name="web_fetch",
+                                  arguments={"url": url, "auto": True},
+                                  result=compact(res, 400), end_time=int(time.time() * 1000))
+                        messages.append({
+                            "role": "user",
+                            "content": "【系统已自动打开搜索结果原文】\n%s\n请依据原文核对事实并给出最终答案。" % res,
+                        })
+                        continue
                 answer = content
                 trace.add(1, "assistant", compact(answer, 2000))
                 log("模型给出最终答案（%d 字）" % len(answer))
@@ -531,7 +664,19 @@ def main():
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
             except Exception:
                 args = {"query": str(raw_args)}
-            budget_s = max(2.0, min(8.0, time_left() - 6))
+            # 给最终作答保留至少 10 秒：临近截止时跳过剩余工具调用，立即进入作答。
+            if tool_calls_used >= 12 or time_left() < 10:
+                skipped = "时间/工具次数预算不足，本次工具调用已跳过；请直接根据已有信息给出最终答案。"
+                trace.add(1, "tool", "", name=name, arguments=args,
+                          result=skipped, end_time=int(time.time() * 1000))
+                messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % (tool_calls_used + 1)),
+                                 "content": skipped})
+                log("跳过工具 %s（剩余 %.1fs）" % (name, time_left()))
+                continue
+            if name == "web_fetch":
+                budget_s = max(3.0, min(11.0, time_left() - 10.0))
+            else:
+                budget_s = max(2.0, min(7.0, time_left() - 10.0))
             t0 = time.time()
             result = run_tool(name, args, budget_s)
             tool_calls_used += 1
@@ -542,6 +687,19 @@ def main():
                 time.time() - t0, len(result)))
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % tool_calls_used),
                              "content": result})
+            if name == "web_search":
+                search_calls += 1
+                for found_url in re.findall(r"(?m)^\s+(https?://\S+)\s*$", result):
+                    if "zhihu.com" not in found_url and found_url not in last_search_urls:
+                        last_search_urls.append(found_url)
+            elif name == "web_fetch":
+                fetch_attempts += 1
+                if fetch_succeeded(result):
+                    fetch_ok_count += 1
+        # 给最终作答留足时间，不在截止前继续开新轮工具。
+        if time_left() < 10:
+            log("剩余 %.1fs，停止工具调用，进入最终作答" % time_left())
+            break
         # 工具调用次数上限：到达后强制进入作答轮
         if tool_calls_used >= 12:
             want_answer = True

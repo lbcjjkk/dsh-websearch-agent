@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""检索工具：多通道并发（Google News / Bing News / 360 / Wikipedia / DDG Lite / GitHub）。
+"""检索工具：多通道并发（Firecrawl / Google News / Bing News / 360 / Wikipedia / DDG Lite / GitHub）。
 
 限时答题场景的取舍：
   * 多通道同时发，谁先回来算谁的，慢通道到点直接丢，不拖整题；
@@ -25,6 +25,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dsh_firecrawl  # noqa: E402
 
 PROXY = "http://127.0.0.1:7897"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -178,6 +181,16 @@ def trip(name, reason):
         pass
     print("[通道熔断] %s：%s（%ds 内不再尝试）"
           % (name, reason, int(DDG_COOLDOWN)), file=sys.stderr)
+
+
+def firecrawl_search(opener, query, timeout):
+    """Firecrawl 搜索主力通道：结果质量高、带真实链接与摘要，失败自动让位给其他通道。"""
+    rows = dsh_firecrawl.search(query, limit=MAX_PER_CHANNEL + 2, timeout=timeout)
+    for row in rows:
+        row["title"] = clean(row.get("title") or "")
+        row["snippet"] = clean(row.get("snippet") or "")
+        row["time"] = parse_time(row.get("time") or "") or row.get("time") or ""
+    return [row for row in rows if row.get("url") and len(row.get("title") or "") >= 2]
 
 
 def google_news(opener, query, timeout):
@@ -391,11 +404,20 @@ def wiki_search(opener, query, timeout):
     except Exception:                                              # noqa: BLE001
         return []
     out = []
+    raw_terms = [t.strip().lower() for t in re.split(r"[\s,，、]+", query) if len(t.strip()) >= 2]
+    stop = {"提出者", "谁提出", "最早", "起源", "来源", "出处", "创始人",
+            "发明者", "什么", "怎么", "意思", "是谁", "哪位", "谁说的"}
+    terms = [t for t in raw_terms if t not in stop]
     for item in (data.get("query") or {}).get("search") or []:
         title = str(item.get("title") or "").strip()
         if len(title) < 2:
             continue
         snippet = clean(item.get("snippet") or "")
+        # 维基全文检索对中文复合查询会召回无关条目；多词查询至少命中一个核心词才保留。
+        if len(raw_terms) >= 2 and terms:
+            blob = (title + " " + snippet).lower()
+            if not any(t in blob for t in terms):
+                continue
         out.append({"channel": "wiki",
                     "title": "%s - 维基百科" % title,
                     "url": "https://%s.wikipedia.org/wiki/%s"
@@ -532,15 +554,16 @@ def github_search(opener, query, timeout):
 
 # 通道 → (处理函数, 线路)。
 # DDG 固定走代理：本机直连 000、代理才 202；360 固定走直连：代理 IP 被反爬拦成 302。
-CHANNELS = (("google-news", google_news, "auto"),
+CHANNELS = (("firecrawl", firecrawl_search, "auto"),
+            ("google-news", google_news, "auto"),
             ("bing-news", bing_news, "auto"),
             ("360-web", news360, "direct"),
             ("wiki", wiki_search, "auto"),
             ("ddg", ddg_html, "proxy"),
             ("github", github_search, "auto"))
 
-# 展示时的通道优先级：综合网页 > 中文网页 > 新闻 > 百科 > 技术。
-CHANNEL_RANK = ("360-web", "ddg", "bing-news", "google-news",
+# 展示时的通道优先级：Firecrawl 综合网页 > 中文网页 > 新闻 > 百科 > 技术。
+CHANNEL_RANK = ("firecrawl", "360-web", "ddg", "bing-news", "google-news",
                 "wiki", "github")
 
 
@@ -569,8 +592,31 @@ def run_channels(opener, query):
     return rows
 
 
+def run_aux(opener, query, budget=2.5):
+    """来源类问题的轻量补充检索：只用新闻/网页通道，不占 Firecrawl 配额。"""
+    wanted = ("bing-news", "360-web", "ddg")
+    results, threads = {}, []
+    started = time.time()
+    for name, func, route in CHANNELS:
+        if name not in wanted:
+            continue
+        def work(channel=name, handler=func, channel_route=route):
+            channel_opener = opener if channel_route == "auto" else build_opener(route=channel_route)
+            results[channel] = handler(channel_opener, query, min(3.0, budget))
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        threads.append(thread)
+    cutoff = started + budget
+    for thread in threads:
+        thread.join(max(0.0, cutoff - time.time()))
+    rows = []
+    for name in wanted:
+        rows.extend(results.get(name) or [])
+    return rows
+
+
 def dedup(rows):
-    """去重后按通道轮询混排：各通道保留自己的相关性顺序，前 5 条不会只剩一个站。"""
+    """去重后混排：Firecrawl 前两条优先，其余按通道轮询，避免单站刷屏。"""
     seen, buckets = set(), {}
     for row in rows:
         key = (row.get("url") or row.get("title") or "").strip().lower()
@@ -580,12 +626,26 @@ def dedup(rows):
         buckets.setdefault(row.get("channel") or "other", []).append(row)
     channels = [c for c in CHANNEL_RANK if c in buckets]
     channels += [c for c in buckets if c not in channels]
-    out, depth = [], 0
-    while any(len(buckets[c]) > depth for c in channels):
-        for c in channels:
+    out, used = [], {}
+    # Firecrawl 是主力网页检索：先保留前两条最相关结果。
+    fc = buckets.get("firecrawl", [])
+    if fc:
+        out.extend(fc[:2])
+        used["firecrawl"] = len(fc[:2])
+    # 其余来源（先不含已预取的 Firecrawl）轮询，保证多来源覆盖。
+    others = [c for c in channels if c != "firecrawl"]
+    depth = 0
+    while any(len(buckets[c]) > depth for c in others):
+        for c in others:
             if len(buckets[c]) > depth:
                 out.append(buckets[c][depth])
         depth += 1
+    # 其他来源不够 5 条时，再用 Firecrawl 剩余结果补齐。
+    if fc:
+        idx = used.get("firecrawl", 0)
+        while idx < len(fc) and len(out) < 8:
+            out.append(fc[idx])
+            idx += 1
     return out
 
 
