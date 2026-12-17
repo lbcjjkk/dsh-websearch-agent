@@ -2,12 +2,10 @@
 # -*- coding: utf-8 -*-
 """微博站内搜索：访客 Cookie + /ajax/statuses/search，返回可抓取的详情页链接。
 
-很多榜单/抽奖/互动榜只发在微博里，普通搜索引擎不一定收录；这里直接用微博
-自己的搜索接口，结果里带 mid，之后用 web_fetch 打开 weibo.com/2/detail/{mid}
-即可读到正文和配图（web_fetch 会自动 OCR 榜单图）。
+用微博自己的搜索接口返回帖子摘要与 mid，之后可用 web_fetch 打开详情页读取正文和配图。
 
 用法：
-    python3 dsh_weibo.py "比乐 9月互动榜单" [focus]
+    python3 dsh_weibo.py "关键词" [uid] [focus] [limit]
 """
 import html
 import http.cookiejar

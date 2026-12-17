@@ -218,110 +218,14 @@ def tool_web_search(query, budget_s):
         return "搜索失败：%s" % exc
     if not rows:
         return "没有搜到结果，请换一组更短的关键词。"
-    # 来源/提出者类问题：从主结果里提取与题干有重合的概念词，轻量补充查词条/采访线索。
-    hint = ""
-    if re.search(r"(提出者|谁提出|谁最早|最早提出|谁说的|创始人|起源|来源|出处|发明者)", query):
-        blob = " ".join((r.get("title") or "") + " " + (r.get("snippet") or "") for r in rows[:10])
-        concepts = []
-        for pat in (r'[“"「『]([^”"」』]{2,12}(?:理论|学说|定律|效应|梗|流派|主义))[”"」』]',
-                    r"([\u4e00-\u9fff]{2}理论)"):
-            for term in re.findall(pat, blob):
-                term = term.strip()
-                if 2 <= len(term) <= 12 and term != "大理论" and term not in concepts:
-                    concepts.append(term)
-        concept, best_len, best_pos = "", 0, 10 ** 9
-        for term in concepts:
-            stem = term[:-2] if term.endswith("理论") else term
-            run_len, run_pos = 0, 10 ** 9
-            for i in range(len(stem)):
-                for j in range(len(query)):
-                    k = 0
-                    while (i + k < len(stem) and j + k < len(query)
-                           and stem[i + k] == query[j + k]):
-                        k += 1
-                    if k >= 2 and (k > run_len or (k == run_len and j < run_pos)):
-                        run_len, run_pos = k, j
-            if run_len >= 2 and (run_len > best_len or
-                                 (run_len == best_len and run_pos < best_pos)):
-                concept, best_len, best_pos = term, run_len, run_pos
-        if concept:
-            aux_query = "%s 提出者 百度百科" % concept
-            left = budget_s - (time.time() - t0)
-            aux_top = []
-            if left >= 1.2:
-                try:
-                    aux_rows = searcher.run_aux(opener, aux_query, min(2.4, left))
-                    scored = []
-                    for row in aux_rows:
-                        if "zhihu.com" in (row.get("url") or "").lower():
-                            continue
-                        sn = row.get("snippet") or ""
-                        ti = row.get("title") or ""
-                        score = 0
-                        if concept in (ti + " " + sn) or concept[:2] in (ti + " " + sn):
-                            score += 3
-                        if any(k in sn for k in ("提出者", "创始人", "来源", "出自",
-                                                 "采访", "当事人", "记者")):
-                            score += 2
-                        if any(k in ti for k in ("提出者", "发声", "来源", "创始人",
-                                                 "谁", "采访")):
-                            score += 1
-                        scored.append((-score, row))
-                    scored.sort(key=lambda item: item[0])
-                    aux_top = [row for _, row in scored[:2]]
-                except Exception:                                  # noqa: BLE001
-                    aux_top = []
-            if aux_top:
-                merged, seen = [], set()
-                for row in aux_top + rows:
-                    key = (row.get("url") or row.get("title") or "").strip().lower()
-                    if key and key not in seen:
-                        seen.add(key)
-                        merged.append(row)
-                rows = merged
-                hint = ("【检索提示】识别到概念词「%s」，已自动补充搜索「%s」的前两条线索；"
-                        "优先打开带提出者/采访/来源的原文核对，不要只查某个子概念推广者。"
-                        % (concept, aux_query))
-            elif "百度百科" not in query:
-                hint = ("【检索提示】识别到概念词「%s」。下一步搜「%s」，"
-                        "打开词条/采访原文核对来源，别只查某个子概念推广者。"
-                        % (concept, aux_query))
-            else:
-                hint = ("【检索提示】打开词条/采访原文核对「%s」的提出者及题目所问属性，"
-                        "别把子概念推广者当成整体提出者。" % concept)
-        elif "百度百科" not in query:
-            hint = ("【检索提示】问的是最早提出者/来源：建议用「核心概念 提出者 百度百科」再搜，"
-                    "并打开带采访/来源的原文核对。")
-    # 结果里出现知乎用户线索（主页链接或「知乎用户 @名 (token)」）时，顺手用公开接口补一行实时计数。
-    extra = []
-    seen_tokens = set()
-    for row in rows[:12]:
-        blob = " ".join(str(row.get(k) or "") for k in ("title", "snippet", "url"))
-        tokens = set(re.findall(r"zhihu\.com/people/([A-Za-z0-9_.\-]+)", blob))
-        if "知乎" in blob:
-            tokens.update(re.findall(r"[（(]([A-Za-z][A-Za-z0-9_.\-]{2,})[）)]", blob))
-        for tok in tokens:
-            if tok.lower() in seen_tokens or tok.lower() in ("http", "https"):
-                continue
-            seen_tokens.add(tok.lower())
-            info = _zhihu_member("https://www.zhihu.com/people/" + tok)
-            if info and "失败" not in info:
-                extra.append("【知乎公开接口】" + info)
-                break
-        if extra:
-            break
-    # 知乎正文抓取已被封死，展示时排到后面，避免占用最宝贵的原文链接位置。
-    display_rows = [r for r in rows if "zhihu.com" not in (r.get("url") or "").lower()]
-    if len(display_rows) < SEARCH_TOP:
-        display_rows = rows
     lines = []
-    for i, row in enumerate(display_rows[:SEARCH_TOP], 1):
+    for i, row in enumerate(rows[:SEARCH_TOP], 1):
         lines.append("%d. %s" % (i, compact(row.get("title") or "", 70)))
         if row.get("snippet"):
             lines.append("   %s" % compact(row.get("snippet"), SEARCH_SNIPPET))
         if row.get("url"):
             lines.append("   %s" % row.get("url"))
-    return "\n".join(extra + ([hint] if hint else []) + lines)[:1900]
+    return "\n".join(lines)[:1900]
 
 
 def _zhihu_member(url):
@@ -476,53 +380,13 @@ def _ocr_image_path(path):
 def _vision_score(url, ocr_text, focus=""):
     blob = ((url or "") + " " + (ocr_text or "")).lower()
     ctx = (CURRENT_PROMPT + " " + focus).lower()
-    low_url = (url or "").lower()
     score = 0
     for tok in re.findall(r"[a-z][a-z0-9_.-]{1,}|[a-z]{1,2}\d+", ctx):
         if len(tok) >= 2 and tok in blob:
             score += 2
         elif len(tok) >= 4 and tok[:3] in blob:
             score += 1
-    # 中文题干与英文图片文件名/OCR 的语义对应（如「比较」↔compare，「准确率」↔acc）
-    if "比较" in ctx and "compare" in low_url:
-        score += 10
-    if ("准确率" in ctx or "accuracy" in ctx) and re.search(r"(^|[/_\-])acc(?:uracy)?[_.-]", low_url):
-        score += 6
-    for word in ("compare", "acc", "epoch", "accuracy", "l2", "weight", "decay", "loss"):
-        if word in blob:
-            score += 1
     return score
-
-
-def _chart_range(prompt):
-    """从题干中解析要比较的整数 x 区间，默认 1..10。"""
-    text = prompt or ""
-    m = re.search(r"前\s*(\d+)\s*(?:个)?\s*(?:epoch|轮|代|步)", text, re.I)
-    if m:
-        return 1, max(1, min(int(m.group(1)), 100))
-    m = re.search(r"(?:第)?\s*(\d+)\s*(?:到|至|[-~—])\s*(\d+)\s*(?:个)?\s*(?:epoch|轮|代|步)?", text, re.I)
-    if m:
-        lo, hi = int(m.group(1)), int(m.group(2))
-        if 0 <= lo < hi <= 100:
-            return lo, hi
-    return 1, 10
-
-
-def _chart_pixel_answer(path, prompt):
-    """像素级比较橙/蓝折线；成功返回答案串，失败返回 None。"""
-    if not path or not re.search(r"折线|曲线", prompt or ""):
-        return None
-    try:
-        lo, hi = _chart_range(prompt)
-        proc = subprocess.run([sys.executable, os.path.join(HERE, "dsh_chart.py"), path, str(lo), str(hi)],
-                              capture_output=True, text=True, timeout=7)
-        if proc.returncode != 0:
-            return None
-        out = (proc.stdout or "").strip()
-        # 空输出且退出 0 可能是没有满足点，也可能是刻度识别失败（脚本只在失败时返回2）
-        return compact(out, 80) if out else "无"
-    except Exception:                                              # noqa: BLE001
-        return None
 
 
 def _vision_read_image(path, focus="", timeout_limit=None):
@@ -567,8 +431,6 @@ def analyze_page_images(text, referer, focus="", max_seconds=None):
     if not urls or _img_left() < 2.0:
         return ""
     notes, items = [], []
-    prompt_focus = (CURRENT_PROMPT + " " + focus)
-    wants_visual = bool(re.search(r"折线|曲线|图表|坐标|颜色|橙色|蓝色|示意|看图|图中|图示|照片|截图|表格", prompt_focus))
     for idx, url in enumerate(urls[:MAX_PAGE_IMAGES], 1):
         if time_left() < 12 or _img_left() < 2.0:
             break
@@ -584,29 +446,15 @@ def analyze_page_images(text, referer, focus="", max_seconds=None):
         if ocr_text:
             notes.append("【配图OCR %d】%s" % (idx, ocr_text))
         items.append((idx, url, path, ocr_text))
-    # 选与题目最相关的图；若是橙/蓝折线比较题，先做客观像素分析
+    # 选与问题最相关的图，交给多模态模型读图；文字识别与语义判断都由模型完成。
     candidates = sorted(items, key=lambda it: (-_vision_score(it[1], it[3], focus), it[0]))
     best = candidates[0] if candidates else None
-    chart_solved = False
-    if wants_visual and _img_left() > 1.5:
-        for it in candidates[:2]:
-            blob = (CURRENT_PROMPT + " " + (it[3] or "")).lower()
-            if re.search(r"橙色|蓝色|l2|weight|decay|wd|accuracy|准确率", blob):
-                ans = _chart_pixel_answer(it[2], CURRENT_PROMPT)
-                if ans is not None:
-                    notes.append("【配图像素分析 %d】橙色曲线高于蓝色曲线的整数x：%s" % (it[0], ans))
-                    chart_solved = True
-                    break
-    if best and not chart_solved and time_left() > 12 and _img_left() > 3.0:
-        ocr_text = best[3] or ""
-        looks_chart = bool(re.search(r"epoch|accuracy|曲线|图例|坐标|横轴|纵轴|折线|柱状|散点|L2|weight.?decay|\bwd\b",
-                                     ocr_text, re.I))
-        if wants_visual or looks_chart:
-            t0 = time.time()
-            vtext = _vision_read_image(best[2], focus=focus, timeout_limit=_img_left() - 1.0)
-            if vtext:
-                notes.append("【配图视觉 %d】%s" % (best[0], vtext))
-                log("配图%d 视觉 %.1fs：%s" % (best[0], time.time() - t0, compact(vtext, 80)))
+    if best and time_left() > 12 and _img_left() > 3.0:
+        t0 = time.time()
+        vtext = _vision_read_image(best[2], focus=focus, timeout_limit=_img_left() - 1.0)
+        if vtext:
+            notes.append("【配图视觉 %d】%s" % (best[0], vtext))
+            log("配图%d 视觉 %.1fs：%s" % (best[0], time.time() - t0, compact(vtext, 80)))
     for _idx, _url, path, _ocr in items:
         try:
             os.remove(path)
@@ -697,61 +545,50 @@ def tool_web_paginate(url, budget_s, pages=9, focus=""):
 
 
 def tool_web_weibo_search(query, budget_s, uid="", focus=""):
-    """微博站内搜索：找博主帖子详情页（榜单/抽奖/公告常只发在微博）。"""
+    """微博站内搜索：找博主帖子详情页。"""
     query = (query or "").strip()
     if not query:
         return "错误：query 不能为空"
-
-    def _run(q):
-        cmd = [sys.executable, os.path.join(HERE, "dsh_weibo.py"), q[:80],
-               str(uid or "")[:30], (focus or "").strip()[:40], "6"]
-        try:
-            return subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=max(5.0, budget_s + 1)).stdout or ""
-        except Exception as exc:                                   # noqa: BLE001
-            return "微博搜索失败：%s" % exc
-
-    out = _run(query).strip()
-    # 完整博主名常被分词切碎：结果太少时把首个词缩成前 4 个字再搜一次。
-    if len(out) < 260 and "失败" not in out:
-        parts = query.split()
-        if parts and len(parts[0]) > 4:
-            short_q = " ".join([parts[0][:4]] + parts[1:])
-            out2 = _run(short_q).strip()
-            if len(out2) > len(out):
-                out = out2
+    cmd = [sys.executable, os.path.join(HERE, "dsh_weibo.py"), query[:80],
+           str(uid or "")[:30], (focus or "").strip()[:40], "6"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=max(5.0, budget_s + 1)).stdout or ""
+    except Exception as exc:                                       # noqa: BLE001
+        out = "微博搜索失败：%s" % exc
+    out = out.strip()
     return compact(out, 2400) if out and "失败" not in out else (out or "微博搜索无结果")
 
 
 TOOLS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "网页搜索，仅返回线索【标题 / 短摘要 / 链接】。摘要不能作为最终依据，下一步必须用 web_fetch 打开最相关原文核对。query 用 2-6 个关键词。",
+        "description": "网页搜索，仅返回线索（标题、短摘要、链接）。下一步用 web_fetch 打开相关原文核对。query 用简洁关键词。",
         "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "搜索关键词，2-6 个词，空格分隔"}},
+            "query": {"type": "string", "description": "搜索关键词，空格分隔"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "web_fetch",
-        "description": "打开网页或 PDF 原文并返回正文节选、页面配图与相关链接；会自动 OCR 配图/读图。长文章/财报可填 focus 关键词定位段落；需要跟进“完整日志/更多/详情”等链接时，看【页面链接】。",
+        "description": "打开网页或 PDF 并返回正文节选、页面配图和相关链接；会自动 OCR 配图并调用视觉模型理解图片。可用 focus 关键词定位长文中的相关段落。",
         "parameters": {"type": "object", "properties": {
-            "url": {"type": "string", "description": "要读取的完整 http(s) 链接（来自搜索结果）"},
-            "focus": {"type": "string", "description": "可选：要在页面里定位的关键词，如「上市开支」「提出者」，空格分隔多个"}},
+            "url": {"type": "string", "description": "要读取的完整 http(s) 链接"},
+            "focus": {"type": "string", "description": "可选：用于定位段落的关键词，空格分隔多个"}},
             "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "web_paginate",
-        "description": "列表/分页批量抓取：一次抓相邻多页并抽取含日期的条目。题目要求统计某栏目在某日期区间内有多少条、或需要连续翻页时使用；focus 填年份月份（如「2024-08 2024-09」）可只保留该时间段条目。",
+        "description": "批量抓取相邻分页列表，返回各页条目及日期信息，用于需要连续翻页或按时间范围筛选列表的场景。",
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string", "description": "列表第一页或任意一页的 URL"},
-            "pages": {"type": "integer", "description": "要抓取的页数，默认9，最多12"},
-            "focus": {"type": "string", "description": "可选：过滤关键词，如「2024-08 2024-09」"}},
+            "pages": {"type": "integer", "description": "要抓取的页数，最多12"},
+            "focus": {"type": "string", "description": "可选：过滤关键词或年月范围"}},
             "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "web_weibo_search",
-        "description": "微博站内搜索：返回微博帖子日期、博主、正文摘要、详情页链接（weibo.com/2/detail/…）与配图数量。题目对象是微博博主/微博榜单/微博活动时优先使用；拿到详情链接后用 web_fetch 打开（会自动 OCR 榜单图）。",
+        "description": "微博站内搜索：返回帖子日期、博主、正文摘要、详情页链接和配图数量；详情页可用 web_fetch 继续读取。",
         "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "搜索词，建议「品牌简称 + 月份 + 关键词」，如「比乐 9月互动榜单」"},
+            "query": {"type": "string", "description": "搜索关键词"},
             "uid": {"type": "string", "description": "可选：博主数字 UID"},
-            "focus": {"type": "string", "description": "可选：年份月份或关键词，如「2026年9月」"}},
+            "focus": {"type": "string", "description": "可选：时间或关键词"}},
             "required": ["query"]}}},
 ]
 
@@ -895,28 +732,18 @@ def scrub_keys(text, key):
 # 主循环
 # --------------------------------------------------------------------------
 SYSTEM_PROMPT = (
-    "你是联网搜索助手：先用工具查资料，再直接回答用户的问题。\n"
-    "1. 复杂问题先拆成子问题（对象/年份/精确数值/来源），逐项查证；遇到多个限定条件时把年份、机构、地点等限定词一起写进 query。需要外部信息时调用 web_search，query 只写 2-6 个关键词（主体 + 属性），不要写整句问句；纯中文搜索效果差或结果是无关新闻时，改用英文关键词或加官网名再搜。\n"
-    "2. 第一轮搜索没有直接答案时，换一组关键词再搜（加「公告/数据/提出者/当事人/official」等限定词，或去掉修饰词）；摘要不够就 web_fetch 读 1-2 个最相关的链接，长文/财报/公告在 focus 里填要找的关键词定位段落。不同来源数字或说法冲突时，以官网、公告、标准、论文或权威媒体原文为准；注意区分同名对象、不同年份/季度和转载摘要。\n"
-    "2b. 查公司财报/公告/统计数据时，记得再用英文词组搜一轮（公司名 + financial results / interim results + 指标），优先抓官方新闻稿或公告原文（PDF 也能解析，可用 focus 定位英文指标名找表格行）；若搜索摘要只有四舍五入的整数约数而题目要具体数值，必须打开公告原文核对多列对照表格里的精确数（保留小数/千分位），不要拿新闻约数代替；也不要用其他季度/全年数字自行加减推算题目所问的数值。题干直接给出公告/PDF/标准链接时，优先 web_fetch 原文并填 focus 定位，不要只看搜索摘要。\n"
-    "2c. 查知乎用户公开数据（如回答数）：先搜「姓名 知乎」，工具识别到主页或英文 ID 会自动附带【知乎公开接口】行；有该行就直接采用并作答，不必再抓网页版（常 403）；历史数据集的条数不是当前计数。问「获赞最高的回答属于什么领域」时，必须搜到该用户具体最高赞回答的标题或正文再归类（搜「用户名 最高赞 回答」「用户名 获赞最多 回答」），绝不能拿账号简介里的职业/兴趣当答案——简介写法律/历史不代表最高赞回答属于该领域；找不到具体回答标题时，至少交叉核对两个来源并对可能领域给出明确判断，不要只复述简介。\n"
-    "2d. 网络热梗/新名词问「最早提出者/创始人/起源」：用题干原词和引号里的口号各搜一次；再把每个核心词拆出来单独搜（如「X理论 提出者」「X理论 提出者 百度百科」「口号 采访」），因为几个并列词可能分别由不同人提出。若结果只出现多个「X理论」概念而没点名整体提出者，工具会自动补充「X理论 提出者 百度百科」线索（看【检索提示】）；直接打开其中带提出者/采访/来源的原文核对，不要重复搜同一 query，也绝不要转去只查某个子概念推广者的学历；若文章提到多个人物，必须核对题干所问的完整口号/把几件事并列说出的当事人，绝不能把某个子概念的推广者当成整个热梗的提出者；只要查证到某人明确把题干中的并列口号/几个动作合在一起说出（采访/原视频/词条来源），就以该人作为主答，首句直接写「姓名，学历/题目所问属性」，不要把其他子概念的推广者写进主答或分散成多人并列；哪怕同时存在多个子概念推广者，只要有人被媒体/词条明确称为把并列动作合在一起说出的提出者，就必须以他为主答，不得答「没有单一提出者」；优先点开带「提出者」「记者采访」「当事人」的原文（常写明姓名、年龄、学校/学历），不同来源冲突以权威媒体采访原文为准；找到人名后再搜「人名 学历」确认。\n"
-    "2e. 人物/奖项/体育/科技/学术等国际话题：用英文关键词再补搜一轮，优先看官网或权威媒体；中文搜索结果被同名赛事/旧闻干扰时，加年份和机构名限定。诺贝尔奖/奖项贡献题：优先 Nobel 官方 press release，focus 用「motivation / citation / awarded for / 获奖理由」，答案要写出官方获奖理由中的核心专业术语与完整短语（不要只写学科名或自行概括）。\n"
-    "2f. 题目要求查官网文档或标准且编号已给出时，可直接按常见地址规则尝试打开原文（例如 RFC 文档为 rfc-editor.org/rfc/rfc<编号>.txt），再用 focus 定位题目指定的完整条目编号；纯文本 .txt 会直接读取原文，按原文标题作答，注意区分目录和正文中的同名编号。\n"
-    "2g. 题目含图片时，先结合【附件识别结果】中的全部文字、数字、图表、坐标与物体计数；需要外部验证再搜索。\n"
-    "2h. 搜索摘要只是线索，绝不能只看摘要就作答：凡涉及事实、数字、人物、日期、结论，都必须至少调用一次 web_fetch 打开最相关原文页面核对（工具会用 Firecrawl 提取正文，优先官方公告/标准/论文/权威媒体）；若打开失败就换搜索结果里的下一个链接，不要反复抓同一页。\n"
-    "2i. 页面信息不全先看工具输出末尾的【页面链接】与【页面配图】：出现「完整日志/full log/查看全部/更多/详情/下一页」等链接时，必须 web_fetch 跟进最相关的那条再作答，不要自己猜 URL；关键信息可能在配图/榜单/截图里，工具会自动给出【配图OCR】与【配图视觉】，直接用它们核对，OCR 只读文字，折线图颜色比较看【配图视觉】。\n"
-    "2j. 列表区间统计/连续翻页：先用 web_fetch 打开列表页并核对栏目名称/面包屑与题干完全一致（如题干要「本科生通知」，不要统计成「通知公告/研究生通知/综合新闻」；如果有多个同名栏目，选发布日期覆盖题目时间段的那个），再用 web_paginate(url, pages=9, focus=\"起止年月\") 一次抓相邻多页；工具开头会给出【区间内共 N 条】，直接采用该计数并核对边界日期，不要自己凭印象数条目，也不要只抓一页估算或一页一页单独 web_fetch 浪费轮次。\n"
-    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音博主资料题先搜「昵称 抖音号/主页」拿到 douyin.com/user/ 链接后直接 web_fetch，工具会读取公开主页字段并给出【抖音公开主页资料】（昵称、抖音号、主页标注年龄、主页标注所在地、IP属地、简介）；若主页年龄或所在地显示「未标注」，说明该字段当前为空，绝不能用出生年份推算年龄、用简介职业或 IP 代替所在地，继续搜「昵称 年龄 个人资料/截图」找图文主页截图核对；找不到任何公开标注就如实回答「主页未标注年龄/所在地（仅显示 IP 属地：X）」，不要编造；文章配图会自动 OCR。\n"
-    "2l. 微博博主/微博榜单题：先调用 web_weibo_search，query 用「品牌简称 + 月份 + 关键词」（如「比乐 9月互动榜单」），focus 填「年份月份」；完整品牌名分词可能搜不到，结果年份不对或结果太少时把博主/品牌词缩短到前 4 个字再搜一次（如「王者世界包打听」→「王者世界」）；微博站内搜索若缺少最新月份，再用 web_search 搜「博主名 微博」，结果里带 `sina.cn/media/{uid}` 的新浪看点上该作者页同步了微博全文，web_fetch 该页并用 focus 填「月份 互动榜」可拿到对应原文链接，再 web_fetch 原文（会自动 OCR 榜单配图）。\n"
-    "2m. YouTube 频道「视频」页问播放量最高的视频：直接 web_fetch 该频道的 `/videos` 链接（如 `https://www.youtube.com/@handle/videos` 或题干给出的频道 URL），工具会自动扫描整个频道并按播放量降序返回标题与链接；以排序第 1 的视频标题判断领域，不要依赖第三方排行站或搜索摘要。\n"
-    "3. 关键年份、精确数字、人名和限定条件务必来自 web_fetch 打开的原文或工具结果；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"
-    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；若多个并列数字答案，统一用英文逗号+空格分隔（如「2, 6」）；英文网站/英文原文中的日期、Source、Layout 代码等要求“原样抄录”的字段必须保留英文原格式（如「5 Sep 2009」），不要自行改写或翻译成中文日期；Layout 字段若原文含空格分隔的多段代码（如「8.1.B.a 2.X1」），必须整段原样抄全，不能只抄前半段；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
-    "题目明确要求只返回日期/数字/选项/某种格式时，严格遵守，只输出该格式，不附加解释；"
-    "问遗产/名录类必须写全项目名称、四位年份、编号、古籍完整书名（含篇名）；"
-    "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；"
-    "只回答题目所问，不确定或题目没问的时间/金额/人名细节不要额外补充；外国人名、机构名、奖项名用「中文译名（英文原名）」格式，避免译名差异；不要写分析过程，不用 Markdown，不超过 260 字。\n"
-    "5. 严禁只用「暂未获得可靠结果/无法给出确定答案」等拒答式兜底；工具或时间耗尽时，也必须基于已检索线索直接给出最可能的答案，首句写姓名/数值/结论；问并列口号的提出者时，已有媒体或词条明确指认整体提出者，就必须以该人为主答，不要因其他子概念有不同推广者就改答「没有单一提出者」。"
+    "你是一个具备网页检索、浏览与多模态理解能力的通用 Agent。你的任务是自主规划检索步骤、调用工具核实事实，并直接回答用户的问题。\n"
+    "工作方式：\n"
+    "1. 先理解问题及其全部限定条件，拆解需要查证的事实；查询时从不同角度、不同语言或不同来源交叉检索，不要把同一组关键词反复搜。\n"
+    "2. web_search 返回的标题和摘要只用于发现线索。涉及事实、数字、日期、人物、引文或结论时，必须用 web_fetch 打开最相关的原始页面核对；需要翻页或统计区间列表时用 web_paginate，需要站内检索时用对应工具。\n"
+    "3. 阅读工具输出时自行判断信息是否足以回答：关注页面正文、表格、PDF、配图 OCR 和配图视觉结果；若信息不全或页面有下一页、详情、原文链接，继续跟进。不同来源冲突时，以原始来源、官方发布或权威原文为准。\n"
+    "4. 工具只是获取信息的渠道；所有语义理解、事实判断、筛选和答案组织都由你完成，不要机械拼接网页片段。\n"
+    "5. 信息足够时停止调用工具，直接输出回答；不要重复打开同一页面或在已经明确的问题上循环。\n"
+    "回答要求：\n"
+    "- 第一句直接给出结论或答案，然后按题目顺序逐项答全；题目有几问就答几问，不省略、不用代词代替全称。\n"
+    "- 只依据工具结果和题目已知信息；找不到信息时基于现有证据给出最可能的明确答案，不要只回“无法确定”。\n"
+    "- 题目要求原样抄录、只返回特定格式或指定语言时，严格遵守原格式与字符（包括空格、大小写、日期格式），不要改写或翻译；数字保留原文精确度和单位，需要换算时写清结果。\n"
+    "- 只回答题目所问，语言简洁，不用 Markdown，不写分析过程；除非题目要求，不额外补充背景。不超过 260 字。\n"
 )
 
 
