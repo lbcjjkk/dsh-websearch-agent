@@ -624,6 +624,17 @@ def tool_web_fetch(url, budget_s, focus=""):
         got = _zhihu_member(url)
         if got:
             return got
+    if re.search(r"(?:youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+))", url) and \
+            not re.search(r"/(?:watch|shorts|playlist|results|search)(?:[/?#]|$)", url):
+        yt_budget = max(10.0, min(48.0, time_left() - 20.0))
+        try:
+            yt_out = subprocess.run(
+                [sys.executable, os.path.join(HERE, "dsh_youtube.py"), url, "90", str(int(yt_budget - 4))],
+                capture_output=True, text=True, timeout=yt_budget + 2).stdout
+            if yt_out and yt_out.strip():
+                return compact(yt_out, 3200)
+        except Exception as exc:                                  # noqa: BLE001
+            log("YouTube 频道排行抓取失败：%s" % exc)
     t0 = time.time()
     budget_s = max(4.0, min(18.0, float(budget_s)))
     env = dict(os.environ)
@@ -678,15 +689,26 @@ def tool_web_weibo_search(query, budget_s, uid="", focus=""):
     query = (query or "").strip()
     if not query:
         return "错误：query 不能为空"
-    cmd = [sys.executable, os.path.join(HERE, "dsh_weibo.py"), query[:80],
-           str(uid or "")[:30], (focus or "").strip()[:40], "6"]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=max(5.0, budget_s + 1)).stdout
-    except Exception as exc:                                       # noqa: BLE001
-        return "微博搜索失败：%s" % exc
-    out = (out or "").strip()
-    return compact(out, 2200) if out else "微博搜索无结果"
+
+    def _run(q):
+        cmd = [sys.executable, os.path.join(HERE, "dsh_weibo.py"), q[:80],
+               str(uid or "")[:30], (focus or "").strip()[:40], "6"]
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=max(5.0, budget_s + 1)).stdout or ""
+        except Exception as exc:                                   # noqa: BLE001
+            return "微博搜索失败：%s" % exc
+
+    out = _run(query).strip()
+    # 完整博主名常被分词切碎：结果太少时把首个词缩成前 4 个字再搜一次。
+    if len(out) < 260 and "失败" not in out:
+        parts = query.split()
+        if parts and len(parts[0]) > 4:
+            short_q = " ".join([parts[0][:4]] + parts[1:])
+            out2 = _run(short_q).strip()
+            if len(out2) > len(out):
+                out = out2
+    return compact(out, 2400) if out and "失败" not in out else (out or "微博搜索无结果")
 
 
 TOOLS = [
@@ -873,10 +895,11 @@ SYSTEM_PROMPT = (
     "2h. 搜索摘要只是线索，绝不能只看摘要就作答：凡涉及事实、数字、人物、日期、结论，都必须至少调用一次 web_fetch 打开最相关原文页面核对（工具会用 Firecrawl 提取正文，优先官方公告/标准/论文/权威媒体）；若打开失败就换搜索结果里的下一个链接，不要反复抓同一页。\n"
     "2i. 页面信息不全先看工具输出末尾的【页面链接】与【页面配图】：出现「完整日志/full log/查看全部/更多/详情/下一页」等链接时，必须 web_fetch 跟进最相关的那条再作答，不要自己猜 URL；关键信息可能在配图/榜单/截图里，工具会自动给出【配图OCR】与【配图视觉】，直接用它们核对，OCR 只读文字，折线图颜色比较看【配图视觉】。\n"
     "2j. 列表区间统计/连续翻页：先用 web_fetch 打开列表页并核对栏目名称/面包屑与题干完全一致（如题干要「本科生通知」，不要统计成「通知公告/研究生通知/综合新闻」；如果有多个同名栏目，选发布日期覆盖题目时间段的那个），再用 web_paginate(url, pages=9, focus=\"起止年月\") 一次抓相邻多页；工具开头会给出【区间内共 N 条】，直接采用该计数并核对边界日期，不要自己凭印象数条目，也不要只抓一页估算或一页一页单独 web_fetch 浪费轮次。\n"
-    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音/微博主页若当前只显示 IP 属地或文字不全，搜「昵称 年龄 几岁 个人资料/截图」并打开图文文章核对，文章配图会自动 OCR。\n"
-    "2l. 微博博主/微博榜单题：先调用 web_weibo_search，query 用「品牌简称 + 月份 + 关键词」（如「比乐 9月互动榜单」），focus 填「年份月份」；完整品牌名分词可能搜不到，结果年份不对时把品牌词缩短再搜一次；拿到结果里的详情链接后必须用 web_fetch 打开（会自动 OCR 榜单配图）。\n"
+    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音/微博主页若当前只显示 IP 属地或文字不全，搜「昵称 年龄 几岁 个人资料/截图」并打开图文文章核对，文章配图会自动 OCR；年龄、所在地必须以主页公开标注或主页截图为依据，禁止用出生日期自行推算年龄，找不到就继续换关键词找截图。\n"
+    "2l. 微博博主/微博榜单题：先调用 web_weibo_search，query 用「品牌简称 + 月份 + 关键词」（如「比乐 9月互动榜单」），focus 填「年份月份」；完整品牌名分词可能搜不到，结果年份不对或结果太少时把博主/品牌词缩短到前 4 个字再搜一次（如「王者世界包打听」→「王者世界」），再配合 web_search 查转载；拿到结果里的详情链接后必须用 web_fetch 打开（会自动 OCR 榜单配图）。\n"
+    "2m. YouTube 频道「视频」页问播放量最高的视频：直接 web_fetch 该频道的 `/videos` 链接（如 `https://www.youtube.com/@handle/videos` 或题干给出的频道 URL），工具会自动扫描整个频道并按播放量降序返回标题与链接；以排序第 1 的视频标题判断领域，不要依赖第三方排行站或搜索摘要。\n"
     "3. 关键年份、精确数字、人名和限定条件务必来自 web_fetch 打开的原文或工具结果；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"
-    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；若多个并列数字答案，统一用英文逗号+空格分隔（如「2, 6」）；英文网站/英文原文中的日期、Source、Layout 代码等要求“原样抄录”的字段必须保留英文原格式（如「5 Sep 2009」），不要自行改写或翻译成中文日期；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
+    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；若多个并列数字答案，统一用英文逗号+空格分隔（如「2, 6」）；英文网站/英文原文中的日期、Source、Layout 代码等要求“原样抄录”的字段必须保留英文原格式（如「5 Sep 2009」），不要自行改写或翻译成中文日期；Layout 字段若原文含空格分隔的多段代码（如「8.1.B.a 2.X1」），必须整段原样抄全，不能只抄前半段；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
     "题目明确要求只返回日期/数字/选项/某种格式时，严格遵守，只输出该格式，不附加解释；"
     "问遗产/名录类必须写全项目名称、四位年份、编号、古籍完整书名（含篇名）；"
     "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；"
