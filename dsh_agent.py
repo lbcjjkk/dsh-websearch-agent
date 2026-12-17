@@ -624,6 +624,18 @@ def tool_web_fetch(url, budget_s, focus=""):
         got = _zhihu_member(url)
         if got:
             return got
+    if re.search(r"douyin\.com/user/|iesdouyin\.com/(?:share/)?user/", url):
+        dy_budget = max(4.0, min(14.0, time_left() - 16.0))
+        try:
+            dy_out = subprocess.run(
+                [sys.executable, os.path.join(HERE, "dsh_douyin.py"), url, str(int(dy_budget))],
+                capture_output=True, text=True, timeout=dy_budget + 2).stdout
+            if dy_out and dy_out.strip() and "抖音主页抓取失败" not in dy_out:
+                return compact(dy_out.strip(), 1800)
+            if dy_out and "抓取失败" in dy_out:
+                log("抖音主页接口失败，改普通抓取：%s" % compact(dy_out.strip(), 80))
+        except Exception as exc:                                  # noqa: BLE001
+            log("抖音主页抓取失败：%s" % exc)
     if re.search(r"(?:youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+))", url) and \
             not re.search(r"/(?:watch|shorts|playlist|results|search)(?:[/?#]|$)", url):
         yt_budget = max(10.0, min(48.0, time_left() - 20.0))
@@ -895,7 +907,7 @@ SYSTEM_PROMPT = (
     "2h. 搜索摘要只是线索，绝不能只看摘要就作答：凡涉及事实、数字、人物、日期、结论，都必须至少调用一次 web_fetch 打开最相关原文页面核对（工具会用 Firecrawl 提取正文，优先官方公告/标准/论文/权威媒体）；若打开失败就换搜索结果里的下一个链接，不要反复抓同一页。\n"
     "2i. 页面信息不全先看工具输出末尾的【页面链接】与【页面配图】：出现「完整日志/full log/查看全部/更多/详情/下一页」等链接时，必须 web_fetch 跟进最相关的那条再作答，不要自己猜 URL；关键信息可能在配图/榜单/截图里，工具会自动给出【配图OCR】与【配图视觉】，直接用它们核对，OCR 只读文字，折线图颜色比较看【配图视觉】。\n"
     "2j. 列表区间统计/连续翻页：先用 web_fetch 打开列表页并核对栏目名称/面包屑与题干完全一致（如题干要「本科生通知」，不要统计成「通知公告/研究生通知/综合新闻」；如果有多个同名栏目，选发布日期覆盖题目时间段的那个），再用 web_paginate(url, pages=9, focus=\"起止年月\") 一次抓相邻多页；工具开头会给出【区间内共 N 条】，直接采用该计数并核对边界日期，不要自己凭印象数条目，也不要只抓一页估算或一页一页单独 web_fetch 浪费轮次。\n"
-    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音/微博主页若当前只显示 IP 属地或文字不全，搜「昵称 年龄 几岁 个人资料/截图」并打开图文文章核对，文章配图会自动 OCR；年龄、所在地必须以主页公开标注或主页截图为依据，禁止用出生日期自行推算年龄，找不到就继续换关键词找截图。\n"
+    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音博主资料题先搜「昵称 抖音号/主页」拿到 douyin.com/user/ 链接后直接 web_fetch，工具会读取公开主页字段并给出【抖音公开主页资料】（昵称、抖音号、主页标注年龄、主页标注所在地、IP属地、简介）；若主页年龄或所在地显示「未标注」，说明该字段当前为空，绝不能用出生年份推算年龄、用简介职业或 IP 代替所在地，继续搜「昵称 年龄 个人资料/截图」找图文主页截图核对；找不到任何公开标注就如实回答「主页未标注年龄/所在地（仅显示 IP 属地：X）」，不要编造；文章配图会自动 OCR。\n"
     "2l. 微博博主/微博榜单题：先调用 web_weibo_search，query 用「品牌简称 + 月份 + 关键词」（如「比乐 9月互动榜单」），focus 填「年份月份」；完整品牌名分词可能搜不到，结果年份不对或结果太少时把博主/品牌词缩短到前 4 个字再搜一次（如「王者世界包打听」→「王者世界」）；微博站内搜索若缺少最新月份，再用 web_search 搜「博主名 微博」，结果里带 `sina.cn/media/{uid}` 的新浪看点上该作者页同步了微博全文，web_fetch 该页并用 focus 填「月份 互动榜」可拿到对应原文链接，再 web_fetch 原文（会自动 OCR 榜单配图）。\n"
     "2m. YouTube 频道「视频」页问播放量最高的视频：直接 web_fetch 该频道的 `/videos` 链接（如 `https://www.youtube.com/@handle/videos` 或题干给出的频道 URL），工具会自动扫描整个频道并按播放量降序返回标题与链接；以排序第 1 的视频标题判断领域，不要依赖第三方排行站或搜索摘要。\n"
     "3. 关键年份、精确数字、人名和限定条件务必来自 web_fetch 打开的原文或工具结果；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"

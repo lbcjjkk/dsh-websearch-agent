@@ -245,7 +245,20 @@ def emit_page(text, focus, limit, label, images=None, links=None):
         print(media)
 
 
+def normalize_url(url):
+    """把含中文/空格的 URL 规范成可请求的 ASCII 形式（保留已有 % 转义）。"""
+    raw = (url or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        path = urllib.parse.quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+        query = urllib.parse.quote(parts.query, safe="=&%/:?@!$'()*+,;[]~-._")
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+    except Exception:                                              # noqa: BLE001
+        return raw
+
+
 def request(url, timeout=REQUEST_TIMEOUT, use_proxy=True):
+    url = normalize_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": random.choice(UAS),
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",

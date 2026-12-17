@@ -44,7 +44,10 @@
 | `dsh_agent.py` | Agent 主程序：参数解析、模型调用、ReAct 工具循环、原文核对强制机制、trace 与 `<hb_result>` 输出、附件 OCR |
 | `dsh_firecrawl.py` | Firecrawl 客户端：Search + Scrape（Markdown 转正文），支持 API Key / 本地密钥文件 / 自建地址 |
 | `dsh_search.py` | 多通道搜索：Firecrawl Search 主力 + Google News（中英）/ Bing News / 360 搜索 / Wikipedia API / DuckDuckGo Lite / GitHub 并发，去重混排返回标题/摘要/URL |
-| `dsh_fetch.py` | 网页抓取：Firecrawl Scrape 优先、本地直连/Jina 兜底、正文截断、`focus` 段落内检索、PDF 解析（12MB） |
+| `dsh_fetch.py` | 网页抓取：Firecrawl Scrape 优先、本地直连/Jina 兜底、中文 URL 自动转义、正文截断、`focus` 段落内检索、PDF 解析（12MB） |
+| `dsh_douyin.py` | 抖音公开主页抓取：本地签名请求官方 profile 接口，输出主页标注年龄/所在地/IP属地/抖音号；`web_fetch` 识别 douyin.com/user 链接时自动调用 |
+| `dsh_youtube.py` | YouTube 频道 `/videos` 全量播放量排行（解析 ytInitialData 与续页） |
+| `dsh_weibo.py` | 微博站内搜索（帖子、详情链接、配图数量） |
 | `dsh_ocr.py` | 附件图片 OCR |
 | `selftest.py` | 离线自测脚本：逐题调用 Agent、校验关键词、统计每题耗时（支持图片附件） |
 | `selftest_questions.jsonl` | 13 道加难自测题（时政/体育/学术/统计/协议/图片/PDF 财报/多跳），也可换成自己的题库 |
@@ -67,7 +70,7 @@ stdout 会输出一对 `<hb_result>...</hb_result>`，其中 JSON 含：
 - `outputs`：`answer.txt` 等产物；
 - `trace`：轨迹文件绝对路径（jsonl，字段 `seq / turn / time / role / content`，工具行含 `name / arguments / result / end_time`）。
 
-可选环境变量：`AGENT_MODEL`（默认 `deepseek-flash`）、`AGENT_DEADLINE`（默认 52s）、
+可选环境变量：`AGENT_MODEL`（默认 `deepseek-flash`）、`AGENT_DEADLINE`（默认 168s；带图片附件预检时自动 52s）、
 `AGENT_MAX_ROUNDS`（默认 12）、`AGENT_PLAN_TOKENS`（默认 640）、`AGENT_ANSWER_TOKENS`（默认 720）、
 `AGENT_SEARCH_TOP`（默认 5）、`AGENT_SNIPPET`（默认 150）、`AGENT_FETCH_CHARS`（默认 1800）、
 `AGENT_LOG_DIR`（默认 `/tmp/dsh_agent_logs`）。
