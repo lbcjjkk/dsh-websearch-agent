@@ -445,13 +445,13 @@ def _download_image(url, referer="", timeout=5.0):
     return path
 
 
-def _ocr_image_paths(paths):
+def _ocr_image_paths(paths, timeout=10):
     """一次进程批量 OCR 多张配图（RapidOCR 只加载一次，省时）。返回与 paths 对齐的文本。"""
     if not paths:
         return []
     try:
         out = subprocess.run([sys.executable, os.path.join(HERE, "dsh_ocr.py")] + list(paths),
-                             capture_output=True, text=True, timeout=10).stdout
+                             capture_output=True, text=True, timeout=max(1.0, min(10.0, float(timeout)))).stdout
     except Exception:                                              # noqa: BLE001
         return ["" for _ in paths]
     chunks = re.split(r"(?m)^===== .*? =====\s*$", out)
@@ -525,7 +525,7 @@ def _chart_pixel_answer(path, prompt):
         return None
 
 
-def _vision_read_image(path, focus=""):
+def _vision_read_image(path, focus="", timeout_limit=None):
     """让多模态模型直接读图；用于折线图/颜色对比等 OCR 读不出的任务。"""
     if not path or not RUN_BASEURL or not RUN_KEY or time_left() < 14:
         return ""
@@ -540,9 +540,12 @@ def _vision_read_image(path, focus=""):
         content = [{"type": "text", "text": question},
                    {"type": "image_url", "image_url": {"url": "data:%s;base64,%s"
                                                          % (mime, base64.b64encode(raw).decode())}}]
+        v_timeout = max(6.0, min(15.0, time_left() - 8))
+        if timeout_limit is not None:
+            v_timeout = min(v_timeout, max(4.0, float(timeout_limit)))
         msg, _ = chat(RUN_BASEURL, RUN_KEY, [{"role": "user", "content": content}],
                       max_tokens=420,
-                      timeout=max(6.0, min(15.0, time_left() - 8)),
+                      timeout=v_timeout,
                       extra={"thinking": {"type": "disabled"}})
         return compact(msg.get("content") or "", 420)
     except Exception as exc:                                       # noqa: BLE001
@@ -550,23 +553,31 @@ def _vision_read_image(path, focus=""):
         return ""
 
 
-def analyze_page_images(text, referer, focus=""):
+def analyze_page_images(text, referer, focus="", max_seconds=None):
     """自动 OCR（必要时多模态读图）页面配图中的前几张；返回追加给模型的文字。"""
+    t_start = time.time()
+    img_deadline = t_start + max_seconds if max_seconds is not None else None
+
+    def _img_left():
+        if img_deadline is None:
+            return 999.0
+        return img_deadline - time.time()
+
     urls = extract_image_urls(text)
-    if not urls:
+    if not urls or _img_left() < 2.0:
         return ""
     notes, items = [], []
     prompt_focus = (CURRENT_PROMPT + " " + focus)
     wants_visual = bool(re.search(r"折线|曲线|图表|坐标|颜色|橙色|蓝色|示意|看图|图中|图示|照片|截图|表格", prompt_focus))
     for idx, url in enumerate(urls[:MAX_PAGE_IMAGES], 1):
-        if time_left() < 12:
+        if time_left() < 12 or _img_left() < 2.0:
             break
-        path = _download_image(url, referer=referer, timeout=5.0)
+        path = _download_image(url, referer=referer, timeout=max(1.5, min(5.0, _img_left() - 0.5)))
         if path:
             items.append((idx, url, path))
     if not items:
         return ""
-    ocr_list = _ocr_image_paths([p for _i, _u, p in items])
+    ocr_list = _ocr_image_paths([p for _i, _u, p in items], timeout=max(1.0, min(10.0, _img_left() - 0.5)))
     raw_items = items
     items = []
     for (idx, url, path), ocr_text in zip(raw_items, ocr_list):
@@ -577,7 +588,7 @@ def analyze_page_images(text, referer, focus=""):
     candidates = sorted(items, key=lambda it: (-_vision_score(it[1], it[3], focus), it[0]))
     best = candidates[0] if candidates else None
     chart_solved = False
-    if wants_visual:
+    if wants_visual and _img_left() > 1.5:
         for it in candidates[:2]:
             blob = (CURRENT_PROMPT + " " + (it[3] or "")).lower()
             if re.search(r"橙色|蓝色|l2|weight|decay|wd|accuracy|准确率", blob):
@@ -586,13 +597,13 @@ def analyze_page_images(text, referer, focus=""):
                     notes.append("【配图像素分析 %d】橙色曲线高于蓝色曲线的整数x：%s" % (it[0], ans))
                     chart_solved = True
                     break
-    if best and not chart_solved and time_left() > 12:
+    if best and not chart_solved and time_left() > 12 and _img_left() > 3.0:
         ocr_text = best[3] or ""
         looks_chart = bool(re.search(r"epoch|accuracy|曲线|图例|坐标|横轴|纵轴|折线|柱状|散点|L2|weight.?decay|\bwd\b",
                                      ocr_text, re.I))
         if wants_visual or looks_chart:
             t0 = time.time()
-            vtext = _vision_read_image(best[2], focus=focus)
+            vtext = _vision_read_image(best[2], focus=focus, timeout_limit=_img_left() - 1.0)
             if vtext:
                 notes.append("【配图视觉 %d】%s" % (best[0], vtext))
                 log("配图%d 视觉 %.1fs：%s" % (best[0], time.time() - t0, compact(vtext, 80)))
@@ -613,24 +624,28 @@ def tool_web_fetch(url, budget_s, focus=""):
         got = _zhihu_member(url)
         if got:
             return got
+    t0 = time.time()
+    budget_s = max(4.0, min(18.0, float(budget_s)))
     env = dict(os.environ)
     env["DSH_FETCH_MAX_CHARS"] = str(max(FETCH_CHARS, 600))
     env["DSH_FETCH_TIMEOUT"] = str(max(3.0, min(6.0, budget_s - 4)))
-    env["DSH_FETCH_TOTAL"] = str(max(4.0, min(14.0, budget_s)))
-    env["DSH_FIRECRAWL_TIMEOUT"] = str(max(3.0, min(8.0, budget_s - 3)))
+    env["DSH_FETCH_TOTAL"] = str(max(4.0, min(12.0, budget_s - 4.0)))
+    env["DSH_FIRECRAWL_TIMEOUT"] = str(max(3.0, min(7.0, budget_s - 5.0)))
     cmd = [sys.executable, os.path.join(HERE, "dsh_fetch.py"), url, str(FETCH_CHARS)]
     focus = (focus or "").strip()
     if focus:
         cmd.append(focus[:60])
     try:
         out = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=max(4.0, budget_s + 1), env=env).stdout
+            cmd, capture_output=True, text=True,
+            timeout=max(4.0, min(13.0, budget_s - 3.0)), env=env).stdout
     except Exception as exc:                                       # noqa: BLE001
         return "抓取失败：%s" % exc
     out = compact(out, FETCH_CHARS + 900)
     if not out:
         return "抓取失败：页面无正文"
-    img_note = analyze_page_images(out, url, focus)
+    img_budget = max(0.0, budget_s - (time.time() - t0))
+    img_note = analyze_page_images(out, url, focus, max_seconds=img_budget) if img_budget > 2.0 else ""
     if img_note:
         out = out + "\n" + img_note
     return out[:FETCH_CHARS + 1500]
@@ -985,7 +1000,7 @@ def main():
                         auto_fetched = True
                         url = last_search_urls[0]
                         log("模型仍未读原文，自动抓取 %s" % url)
-                        auto_budget = max(4.0, min(11.0, left_now - 10.0))
+                        auto_budget = max(4.0, min(18.0, left_now - 10.0))
                         res = tool_web_fetch(url, auto_budget)
                         fetch_attempts += 1
                         if fetch_succeeded(res):
@@ -1027,7 +1042,7 @@ def main():
                 log("跳过工具 %s（剩余 %.1fs）" % (name, time_left()))
                 continue
             if name == "web_fetch":
-                budget_s = max(3.0, min(11.0, time_left() - 10.0))
+                budget_s = max(4.0, min(18.0, time_left() - 10.0))
             elif name == "web_paginate":
                 budget_s = max(5.0, min(16.0, time_left() - 10.0))
             elif name == "web_weibo_search":
