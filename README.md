@@ -16,6 +16,7 @@
         ├─ web_search(query)             ← Firecrawl 主力 + 多通道并发检索
         ├─ web_fetch(url, focus?)        ← 读取网页 / PDF / 图片原文；长文 focus 定位段落
         ├─ web_paginate / web_weibo_search
+        ├─ browser_open                  ← 可选 Playwright 无头浏览器渲染动态页面
         ├─ evidence_note                 ← 记录已核实事实与来源 URL
         ├─ analyze_progress              ← 判断 sufficient / insufficient / mismatched
         └─ 预算用尽 → 强制纯文本作答（即使模型想继续调工具）
@@ -33,7 +34,8 @@
 - **省 Token**：每次搜索只回填前 5 条结果的标题 + 150 字摘要 + 链接，页面正文默认抓 1800 字并用 `focus` 做段内检索；
 - **省时间**：搜索通道并发（总闸门 7s），整题默认预算 168s（平台单题限时 180s）；
 - **稳定性**：模型网关偶发 502/503 或超时时自动退避重试；工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；输出前对 key 做脱敏；`--model` 参数会覆盖默认模型名；
-- **多模态**：图片先用 OCR，再用多模态模型先输出“结论”再列依据；折线图/柱状图逐刻度核对；`web_fetch` 可直接读取图片 URL，图片抓取失败会尝试常见尺寸与 Referer 变体；
+- **多模态**：图片先用 OCR，再用多模态模型先输出“结论”再列依据；折线图/柱状图用两次独立读图 + 模型核对减少偶发误读；`web_fetch` 可直接读取图片 URL，图片抓取失败会尝试常见尺寸与 Referer 变体；
+- **动态网页**：`browser_open` 使用 Playwright 无头 Chromium 渲染页面并滚动加载；未安装 playwright 时返回明确提示，不影响其他工具；
 - **PDF / 财报**：支持直接抓 PDF（最大 12MB）并用 `pdftotext -layout` 解析，`focus` 会优先返回数字列最多的表格行；代理 SSL 或 403/451 被拦截时自动改直连重试；
 - **面向未知题**：提示词只给通用检索策略（规划、原文核对、证据记录、进度反思、交叉验证、严格输出格式），不含任何题目答案。
 

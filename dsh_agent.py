@@ -418,25 +418,34 @@ def _vision_score(url, ocr_text, focus=""):
     return score
 
 
-def _vision_read_image(path, focus="", timeout_limit=None):
-    """让多模态模型直接读图：先抄录图中证据，再回答问题。"""
-    if not path or not RUN_BASEURL or not RUN_KEY or time_left() < 14:
+def _vision_prepare(path):
+    """小图放大后再送视觉模型，提升折线图/小字识别稳定性；Pillow 不可用时原图返回。"""
+    try:
+        if not path or os.path.exists(path + ".up.png"):
+            return path + ".up.png" if path and os.path.exists(path + ".up.png") else path
+        from PIL import Image, ImageEnhance
+        img = Image.open(path).convert("RGB")
+        w, h = img.size
+        if max(w, h) < 1000:
+            scale = min(3.0, 1800.0 / max(w, h))
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+            img = ImageEnhance.Contrast(img).enhance(1.08)
+            out = path + ".up.png"
+            img.save(out)
+            return out
+    except Exception:                                              # noqa: BLE001
+        pass
+    return path
+
+
+def _vision_call(path, question, timeout_limit=None, max_tokens=1000):
+    if not path or not RUN_BASEURL or not RUN_KEY or time_left() < 12:
         return ""
     try:
-        with open(path, "rb") as fh:
+        vpath = _vision_prepare(path)
+        with open(vpath, "rb") as fh:
             raw = fh.read()
         mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/webp" if raw[:4] == b"RIFF" else "image/jpeg"
-        question = (
-            "请阅读这张网页配图并回答问题。只依据图片中真实可见的信息。\n"
-            "输出格式：\n"
-            "结论：<直接给出题目答案；若题目要求只输出特定格式，这里也严格遵守>\n"
-            "依据：<先说明图片类型并抄录标题、图例、坐标轴、单位、关键文字和表格；"
-            "如果是折线图或柱状图，先确认每条曲线/柱子的颜色与图例、横纵轴刻度，"
-            "再逐个核对横轴整数刻度上的数值或高低关系；看不清或图中没有的信息写“无法辨认”，不要猜>\n"
-            "问题：" + compact(CURRENT_PROMPT, 520)
-        )
-        if focus:
-            question += "\n页面相关关键词：" + compact(focus, 80)
         content = [{"type": "text", "text": question},
                    {"type": "image_url", "image_url": {"url": "data:%s;base64,%s"
                                                          % (mime, base64.b64encode(raw).decode())}}]
@@ -444,13 +453,71 @@ def _vision_read_image(path, focus="", timeout_limit=None):
         if timeout_limit is not None:
             v_timeout = min(v_timeout, max(4.0, float(timeout_limit)))
         msg, _ = chat(RUN_BASEURL, RUN_KEY, [{"role": "user", "content": content}],
-                      max_tokens=1000,
+                      max_tokens=max_tokens,
                       timeout=v_timeout,
                       extra={"model": VISION_MODEL, "thinking": {"type": "disabled"}})
         return compact(msg.get("content") or "", 1000)
     except Exception as exc:                                       # noqa: BLE001
         log("配图视觉识别失败：%s" % exc)
         return ""
+
+
+def _vision_read_image(path, focus="", timeout_limit=None):
+    """让多模态模型直接读图：先抄录图中证据，再回答问题。"""
+    question = (
+        "请阅读这张网页配图并回答问题。只依据图片中真实可见的信息。\n"
+        "输出格式：\n"
+        "结论：<直接给出题目答案；若题目要求只输出特定格式，这里也严格遵守>\n"
+        "依据：<先说明图片类型并抄录标题、图例、坐标轴、单位、关键文字和表格；"
+        "如果是折线图或柱状图，先确认每条曲线/柱子的颜色与图例、横纵轴刻度，"
+        "再逐个核对横轴整数刻度上的数值或高低关系；看不清或图中没有的信息写“无法辨认”，不要猜>\n"
+        "问题：" + compact(CURRENT_PROMPT, 520)
+    )
+    if focus:
+        question += "\n页面相关关键词：" + compact(focus, 80)
+    return _vision_call(path, question, timeout_limit=timeout_limit, max_tokens=1000)
+
+
+def _vision_read_image_checked(path, focus="", timeout_limit=None):
+    """图表类图片用两次独立读图 + 模型核对减少视觉模型偶发误读；仍全部由大模型完成。"""
+    first = _vision_read_image(path, focus=focus, timeout_limit=timeout_limit)
+    if not first:
+        return ""
+    low = first.lower()
+    if not any(word in low for word in ("折线图", "柱状图", "散点图", "曲线", "line chart", "bar chart", "scatter")):
+        return first
+    if time_left() < 22:
+        return first
+    question = (
+        "请独立逐点复核这张图表，不要参考任何先前结论，只依据图中可见信息。\n"
+        "输出格式：\n"
+        "结论：<直接回答题目；若题目要求只输出特定格式，这里也严格遵守>\n"
+        "依据：<抄录图例、每条曲线的颜色、横纵轴名称与刻度；对前 12 个横轴整数刻度，"
+        "逐个写出各曲线的估计数值或明确的高低关系；某刻度两条线接近到无法区分时写“不确定”，不要强行选>\n"
+        "问题：" + compact(CURRENT_PROMPT, 520)
+    )
+    if focus:
+        question += "\n页面相关关键词：" + compact(focus, 80)
+    second = _vision_call(path, question, timeout_limit=timeout_limit, max_tokens=1000)
+    if not second:
+        return first
+    try:
+        reconcile = (
+            "你是事实核验器。下面是对同一张图表和同一问题的两次独立读图结果，请核对冲突并给出更可靠的答案。\n"
+            "问题：" + compact(CURRENT_PROMPT, 520) + "\n\n结果 A：\n" + first + "\n\n结果 B：\n" + second +
+            "\n\n要求：只依据图中可见证据；若两份依据对某刻度的高低冲突，比较各自记录的数值/位置，"
+            "无法确认的点不要列入答案；若两者结论一致则保留。\n"
+            "输出格式：\n结论：<最终答案>\n依据：<一句话说明关键逐点比较结果>"
+        )
+        msg, _ = chat(RUN_BASEURL, RUN_KEY, [{"role": "user", "content": reconcile}],
+                      max_tokens=420, timeout=max(5.0, min(12.0, time_left() - 8)),
+                      extra={"thinking": {"type": "disabled"}})
+        final = compact(msg.get("content") or "", 700)
+        if final:
+            return final
+    except Exception as exc:                                       # noqa: BLE001
+        log("视觉结果核对失败：%s" % exc)
+    return first
 
 
 def analyze_page_images(text, referer, focus="", max_seconds=None):
@@ -487,7 +554,7 @@ def analyze_page_images(text, referer, focus="", max_seconds=None):
     best = candidates[0] if candidates else None
     if best and time_left() > 12 and _img_left() > 3.0:
         t0 = time.time()
-        vtext = _vision_read_image(best[2], focus=focus, timeout_limit=_img_left() - 1.0)
+        vtext = _vision_read_image_checked(best[2], focus=focus, timeout_limit=_img_left() - 1.0)
         if vtext:
             notes.append("【配图视觉 %d】%s" % (best[0], vtext))
             log("配图%d 视觉 %.1fs：%s" % (best[0], time.time() - t0, compact(vtext, 80)))
@@ -516,7 +583,7 @@ def tool_web_fetch(url, budget_s, focus=""):
             ocr = _ocr_image_path(path)
             if ocr:
                 notes.append("【图片文字】" + ocr)
-            vis = _vision_read_image(path, focus=focus, timeout_limit=max(4.0, img_budget - 1.0))
+            vis = _vision_read_image_checked(path, focus=focus, timeout_limit=max(4.0, img_budget - 1.0))
             if vis:
                 notes.append("【图片视觉】" + vis)
         finally:
@@ -619,6 +686,27 @@ def tool_web_weibo_search(query, budget_s, uid="", focus=""):
     return compact(out, 2400) if out and "失败" not in out else (out or "微博搜索无结果")
 
 
+def tool_browser_open(url, budget_s, scroll=2, wait_ms=1500):
+    """无头浏览器渲染动态网页（滚动加载、JS 渲染、普通 web_fetch 打不开时使用）。"""
+    url = (url or "").strip()
+    if not url.startswith("http"):
+        return "错误：url 必须以 http 开头"
+    cmd = [sys.executable, os.path.join(HERE, "dsh_browser.py"), url[:1000],
+           str(int(scroll or 2))[:2], str(int(wait_ms or 1500))[:5]]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=max(6.0, min(28.0, float(budget_s) + 1)))
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if not out and err:
+            return "浏览器打开失败：" + compact(err, 300)
+        return compact(out, 3600) if out else "浏览器未返回内容。"
+    except subprocess.TimeoutExpired:
+        return "浏览器打开超时，请换一个来源或稍后再试。"
+    except Exception as exc:                                       # noqa: BLE001
+        return "浏览器打开失败：%s" % exc
+
+
 def tool_plan_next_searches(gaps, queries):
     """结构化规划工具：模型把信息缺口和下一轮候选查询显式写下来。"""
     if isinstance(gaps, str):
@@ -714,6 +802,14 @@ TOOLS = [
             "focus": {"type": "string", "description": "可选：时间或关键词"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
+        "name": "browser_open",
+        "description": "通用无头浏览器：渲染动态网页并可向下滚动加载，返回可见文本与页面链接。普通 web_fetch 打不开、返回 403、内容为空或页面需要滚动/点击加载时使用。",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "要打开的完整 http(s) 链接"},
+            "scroll": {"type": "integer", "description": "向下滚动次数，0-5，默认2"},
+            "wait_ms": {"type": "integer", "description": "页面加载后等待毫秒数，默认1500"}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "evidence_note",
         "description": "记录一条已从原文核实的事实及其来源 URL/页面标题；最终作答前用它整理证据，避免把搜索摘要当成事实。",
         "parameters": {"type": "object", "properties": {
@@ -761,6 +857,9 @@ def run_tool(name, args, budget_s):
     if name == "web_weibo_search":
         return tool_web_weibo_search(args.get("query", ""), budget_s,
                                      args.get("uid", ""), args.get("focus", ""))
+    if name == "browser_open":
+        return tool_browser_open(args.get("url", ""), budget_s,
+                                 args.get("scroll", 2), args.get("wait_ms", 1500))
     return "未知工具：%s" % name
 
 
@@ -884,7 +983,7 @@ SYSTEM_PROMPT = (
     "你是一个具备网页检索、浏览与多模态理解能力的通用 Agent。你的任务是自主规划检索步骤、调用工具核实事实，并直接回答用户的问题。\n"
     "工作方式：\n"
     "1. 先理解问题及全部限定条件，拆成需要查证的事实。复杂或多跳问题先调用 plan_next_searches 写下信息缺口和下一轮候选搜索词；简单问题可直接搜索。\n"
-    "2. web_search 返回的标题和摘要只是线索，不能作为最终依据。涉及事实、数字、日期、人物、引文或结论时，必须用 web_fetch 打开最相关的原始页面核对；需要翻页或统计区间列表时用 web_paginate，需要站内检索时用对应工具。\n"
+    "2. web_search 返回的标题和摘要只是线索，不能作为最终依据。涉及事实、数字、日期、人物、引文或结论时，必须用 web_fetch 打开最相关的原始页面核对；需要翻页或统计区间列表时用 web_paginate，需要站内检索时用对应工具。若 web_fetch 打不开、返回 403/内容为空，或页面内容明显需要滚动/点击才加载，改用 browser_open 渲染后再读。\n"
     "3. 阅读页面后，用 evidence_note 记录已从原文核实的关键事实和来源 URL。关注正文、表格、PDF、配图 OCR 和配图视觉结果；若信息不全或页面有下一页、详情、原文链接，继续跟进。若工具已返回【配图视觉】或【图片视觉】的结论且图片就是题目所问的图，直接采用该结论，不要反复抓同一张图。不同来源冲突时，以原始来源、官方发布或权威原文为准。\n"
     "4. 每轮检索后可用 analyze_progress 判断当前证据状态：sufficient（足够）/ insufficient（不足）/ mismatched（方向不匹配）。不足时补齐缺失信息；不匹配时换关键词、换语言或换来源，不重复同一查询；足够时停止调用工具，直接作答。\n"
     "5. 工具只是获取信息的渠道；所有语义理解、事实判断、筛选和答案组织都由你完成，不要机械拼接网页片段。\n"
@@ -916,7 +1015,7 @@ def main():
 
     answer = ""
     outputs = []
-    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch / web_paginate / web_weibo_search / "
+    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch / web_paginate / web_weibo_search / browser_open / "
                 "plan_next_searches / evidence_note / analyze_progress（由模型决定调用）。")
     trace.add(0, "system", sys_note)
 
@@ -1065,6 +1164,8 @@ def main():
                 budget_s = max(5.0, min(16.0, time_left() - 10.0))
             elif name == "web_weibo_search":
                 budget_s = max(4.0, min(10.0, time_left() - 10.0))
+            elif name == "browser_open":
+                budget_s = max(8.0, min(28.0, time_left() - 10.0))
             else:
                 budget_s = max(2.0, min(7.0, time_left() - 10.0))
             t0 = time.time()
