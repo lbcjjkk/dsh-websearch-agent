@@ -42,8 +42,8 @@ UAS = [
     "Chrome/121.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36",
 ]
 BLOCK_MARKERS = ("实名认证", "手机号验证", "请登录", "扫码登录", "账号异常", "访问受限",
                  "仅限登录用户", "页面不存在", "该内容已被删除", "安全验证", "人机验证",
@@ -113,6 +113,136 @@ def to_text(page):
     page = re.sub(r"[ \t\r\f\v]+", " ", page)
     page = re.sub(r"\n\s*\n+", "\n", page)
     return page.strip()
+
+
+_IMG_JUNK = ("face.t.sinajs.cn", "smiley", "emoji", "emoticon", "favicon",
+             "qrcode", "qr-code", "avatar", "logo.", "/logo", "icon_", "/icon",
+             "static/media", "get_app", "loading", "spacer", "blank.gif",
+             "tvax1.sinaimg", "tvax2.sinaimg", "tvax3.sinaimg", "tvax4.sinaimg")
+_LINK_WORDS = ("下一页", "下页", "上一页", "尾页", "next", "more", "full", "public log",
+               "update", "updates", "log", "完整", "全部", "更多", "详情", "查看",
+               "archive", "page", "list", "index", "source", "原文", "附件", "download")
+
+
+def _attrs(tag):
+    out = {}
+    for m in re.finditer(r'([A-Za-z0-9_-]+)\s*=\s*(["\'])(.*?)\2', tag, re.S):
+        out[m.group(1).lower()] = html.unescape(m.group(3)).strip()
+    return out
+
+
+def extract_media(page, base_url):
+    """从原始 HTML 提取正文配图与链接线索（图片优先 data-src，链接保留锚文本）。"""
+    images, links, seen_i, seen_l = [], [], set(), set()
+    for tag in re.findall(r"<img\b[^>]*>", page or "", flags=re.I | re.S):
+        attrs = _attrs(tag)
+        alt = re.sub(r"\s+", " ", attrs.get("alt") or "").strip()
+        src = ""
+        for key in ("data-src", "data-original", "data-url", "data-lazy-src",
+                    "data-echo", "data-actualsrc", "src"):
+            val = attrs.get(key) or ""
+            if val and not val.startswith("data:"):
+                src = val
+                break
+        if not src:
+            continue
+        src = urllib.parse.urljoin(base_url, src).strip()
+        if not src.startswith("http"):
+            continue
+        low = (src + " " + alt).lower()
+        if any(bad in low for bad in _IMG_JUNK):
+            continue
+        path = urllib.parse.urlsplit(src).path.lower()
+        if not path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")) and not any(
+                h in low for h in ("sinaimg.cn", "douyinpic.com", "xhscdn.com", "byteimg.com")):
+            continue
+        if src in seen_i:
+            continue
+        seen_i.add(src)
+        images.append((alt[:50], src))
+    for m in re.finditer(r"<a\b([^>]*)>(.*?)</a>", page or "", flags=re.I | re.S):
+        attrs = _attrs(m.group(1))
+        href = attrs.get("href") or ""
+        if not href or href.lower().startswith(("javascript:", "#", "mailto:", "tel:")):
+            continue
+        href = urllib.parse.urljoin(base_url, html.unescape(href)).strip()
+        if not href.startswith("http"):
+            continue
+        text = re.sub(r"<[^>]+>", " ", m.group(2))
+        text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+        if not text or len(text) > 400:
+            continue
+        key = (text.lower(), href)
+        if key in seen_l:
+            continue
+        seen_l.add(key)
+        links.append((text, href))
+    return images, links
+
+
+def media_note(images, links, focus="", max_images=6, max_links=10, budget=850):
+    """渲染【页面配图】与【页面链接】，优先保留与 focus 或翻页/完整日志相关的链接。"""
+    if not images and not links:
+        return ""
+    terms = [t.lower() for t in re.split(r"[\s,，、]+", focus or "") if len(t.strip()) >= 2]
+    scored = []
+    for idx, (text, href) in enumerate(links):
+        blob = (text + " " + href).lower()
+        score = sum(3 for t in terms if t in blob)
+        if any(word in blob for word in _LINK_WORDS):
+            score += 2
+        if text.lower() in ("下一页", "下页", "next", "more", "更多", "完整日志", "查看完整日志"):
+            score += 3
+        if score > 0:
+            scored.append((-score, idx, text, href))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    picked, seen = [], set()
+    for _score, _idx, text, href in scored[:max_links]:
+        if href in seen:
+            continue
+        seen.add(href)
+        picked.append((text, href))
+    # 如果关键词链接不足，再补前几条普通链接，让模型能看到站内导航。
+    if len(picked) < 4:
+        for text, href in links[:8]:
+            if href not in seen:
+                seen.add(href)
+                picked.append((text, href))
+            if len(picked) >= 4:
+                break
+    parts, used = [], 0
+    if images:
+        parts.append("【页面配图】")
+        for i, (alt, src) in enumerate(images[:max_images], 1):
+            line = "%d. %s%s" % (i, ("[%s] " % alt) if alt else "", src)
+            if used + len(line) > budget:
+                break
+            parts.append(line)
+            used += len(line) + 1
+    if picked and used < budget:
+        parts.append("【页面链接】")
+        for i, (text, href) in enumerate(picked, 1):
+            shown = text[:60]
+            for t in terms:
+                pos = text.lower().find(t)
+                if pos >= 0:
+                    shown = text[max(0, pos - 24):pos + 40].strip()
+                    break
+            line = "%d. %s -> %s" % (i, shown, href)
+            if used + len(line) > budget:
+                break
+            parts.append(line)
+            used += len(line) + 1
+    return "\n".join(parts)[:budget]
+
+
+def emit_page(text, focus, limit, label, images=None, links=None):
+    """输出正文节选 + 页面配图/链接线索；有媒体线索时给正文留 65% 预算。"""
+    media = media_note(images or [], links or [], focus)
+    main_limit = max(500, int(limit * 0.65)) if media else limit
+    emit_text(text, focus, main_limit, label)
+    if media:
+        print(media)
 
 
 def request(url, timeout=REQUEST_TIMEOUT, use_proxy=True):
@@ -239,8 +369,8 @@ def focus_excerpts(text, focus, limit):
         low = line.lower()
         if not any(t in low for t in terms):
             continue
-        # 短的命中行（标题/表格行）往往信息最密，连同后面两行一起给出（金额常在邻行/邻列）。
-        block = " | ".join(x.strip() for x in all_lines[idx:idx + 3] if x.strip())
+        # 长的命中块打包 5 行，便于把相邻的日期、配图、来源字段一起带给模型。
+        block = " | ".join(x.strip() for x in all_lines[idx:idx + 5] if x.strip())
         block = block[:420]
         key = block[:60]
         if not block or key in seen:
@@ -293,8 +423,21 @@ def via_firecrawl(url, limit, focus, budget):
     if len(text) < 1500 and looks_blocked(text):
         print("Firecrawl 拿到的疑似拦截页，继续尝试本地抓取…")
         return False
+    images, links = [], []
+    # Firecrawl 的 Markdown 会丢掉 <a href> 和懒加载图片；本地 HTML 再补一份配图/链接线索。
+    local_budget = min(3.5, max(1.0, budget - 2.0))
+    try:
+        st, final_url, ctype, raw = request(url, timeout=local_budget, use_proxy=False)
+        if st == 200 and raw and "html" in (ctype or "").lower():
+            page = decode(raw, ctype)
+            images, links = extract_media(page, final_url)
+    except Exception:                                              # noqa: BLE001
+        pass
+    for anchor, href in re.findall(r"\[链接:([^\]]+)\]\s*(https?://[^\s\]\)]+)", text):
+        if not any(href == h for _t, h in links):
+            links.append((anchor.strip(), href.rstrip(".,;")))
     print("【Firecrawl 原文】")
-    emit_text(text, focus, limit, "原文")
+    emit_page(text, focus, limit, "原文", images, links)
     return True
 
 
@@ -368,9 +511,11 @@ def main():
             print("直连失败（6s 内）：%s" % err)
         is_pdf = "pdf" in ctype.lower()
         if status == 200 and not is_pdf:
-            text = strip_boilerplate(to_text(decode(raw, ctype)))
+            page = decode(raw, ctype)
+            text = strip_boilerplate(to_text(page))
             if text and not looks_blocked(text):
-                emit_text(text, focus, limit, "页面")
+                images, links = extract_media(page, final_url)
+                emit_page(text, focus, limit, "页面", images, links)
                 return 0
             print("命中反爬/空正文")
         elif is_pdf and raw:

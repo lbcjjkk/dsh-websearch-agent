@@ -14,6 +14,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE_URL = (os.environ.get("FIRECRAWL_API_URL") or "https://api.firecrawl.dev").rstrip("/")
@@ -22,10 +23,19 @@ BREAKER = "/tmp/dsh_bench_logs/firecrawl_breaker.json"
 COOLDOWN = 45.0
 
 _IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _TAG_RE = re.compile(r"<[^>]{1,240}>")
 _SPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _WS_RE = re.compile(r"\s+")
+_JUNK_IMG = ("face.t.sinajs.cn", "smiley", "emoji", "emoticon", "favicon",
+             "qrcode", "qr-code", "avatar", "logo.", "/logo", "icon_", "/icon",
+             "static/media", "get_app",
+             "tvax1.sinaimg", "tvax2.sinaimg", "tvax3.sinaimg", "tvax4.sinaimg")
+_IMPORTANT_LINK_WORDS = ("full", "public log", " log", "update", "more", "next",
+                         "下一页", "下页", "更多", "完整", "查看全部", "详情",
+                         "archive", "source", "原文", "附件", "history", "see all")
 
 
 def api_key():
@@ -101,8 +111,37 @@ def clean_inline(text, limit=420):
     return text
 
 
-def markdown_to_text(markdown):
-    """保留段落/表格行结构（focus 需要逐行定位），去掉图片、链接 URL 与装饰符。"""
+def _image_marker(alt, src, base_url=""):
+    """把 Markdown 图片转成可下载的 [图片] 行；跳过表情、图标、头像等装饰图。"""
+    alt = (alt or "").strip()
+    src = (src or "").strip()
+    if not src or src.startswith("data:"):
+        return " "
+    if base_url and not re.match(r"^https?://", src, re.I):
+        src = urllib.parse.urljoin(base_url, src)
+    low = (alt + " " + src).lower()
+    if any(bad in low for bad in _JUNK_IMG):
+        return " "
+    label = alt[:40] if alt and len(alt) <= 40 else "图"
+    return " [图片:%s] %s " % (label, src)
+
+
+def _link_marker(text, href, base_url=""):
+    """只保留“完整日志/更多/下一页/原文”等高价值链接的绝对 URL，其余只留锚文本。"""
+    text = (text or "").strip()
+    href = (href or "").strip()
+    if not href or href.startswith("data:"):
+        return text
+    if base_url and not re.match(r"^https?://", href, re.I):
+        href = urllib.parse.urljoin(base_url, href)
+    low = (text + " " + href).lower()
+    if len(text) <= 60 and any(word in low for word in _IMPORTANT_LINK_WORDS):
+        return " [链接:%s] %s " % (text[:50], href)
+    return text
+
+
+def markdown_to_text(markdown, base_url=""):
+    """保留段落/表格行结构，保留正文配图的绝对 URL，去掉装饰图片与链接 URL。"""
     md = markdown or ""
     md = re.sub(r"<script[^>]*>.*?</script>", " ", md, flags=re.S | re.I)
     md = re.sub(r"<style[^>]*>.*?</style>", " ", md, flags=re.S | re.I)
@@ -111,7 +150,8 @@ def markdown_to_text(markdown):
     for line in md.split("\n"):
         if re.match(r"^\s*```", line):
             continue
-        line = _IMG_RE.sub(" ", line)
+        line = _MD_IMG_RE.sub(lambda m: _image_marker(m.group(1), m.group(2), base_url), line)
+        line = _MD_LINK_RE.sub(lambda m: _link_marker(m.group(1), m.group(2), base_url), line)
         line = _LINK_RE.sub(r"\1", line)
         line = _TAG_RE.sub(" ", line)
         line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
@@ -161,7 +201,7 @@ def scrape(url, timeout=10):
         return ""
     payload = {
         "url": url,
-        "formats": ["markdown"],
+        "formats": ["markdown", "links"],
         "onlyMainContent": True,
         "blockAds": True,
         "removeBase64Images": True,
@@ -172,4 +212,19 @@ def scrape(url, timeout=10):
         return ""
     info = data.get("data") or {}
     markdown = info.get("markdown") or info.get("content") or ""
-    return markdown_to_text(markdown)
+    text = markdown_to_text(markdown, base_url=url)
+    # Firecrawl 的 links 列表没有锚文本，但能兜住 Markdown 被清洗掉的关键链接
+    # （例如 Dove 的 updates.php 完整公开日志、列表下一页等）。
+    extra = []
+    for href in (info.get("links") or []):
+        if not isinstance(href, str) or not href.startswith("http") or "#" in href:
+            continue
+        low = href.lower()
+        if any(w in low for w in ("update", "/log", "full", "/list", "page=", "next", "more", "detail", "archive", "history")):
+            if href not in text and all(href != e[1] for e in extra):
+                extra.append(("页面链接", href))
+        if len(extra) >= 12:
+            break
+    if extra:
+        text += "\n" + " ".join("[链接:%s] %s" % (label, href) for label, href in extra)
+    return text

@@ -30,8 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dsh_firecrawl  # noqa: E402
 
 PROXY = "http://127.0.0.1:7897"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 # 超时不再写死在调用点：默认值保留，环境变量可覆盖（调试/评测机不必改代码）。
 REQUEST_TIMEOUT = float(os.environ.get("DSH_SEARCH_TIMEOUT") or 6)

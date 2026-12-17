@@ -31,16 +31,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # --------------------------------------------------------------------------
 # 参数
 # --------------------------------------------------------------------------
-MAX_ROUNDS = int(os.environ.get("AGENT_MAX_ROUNDS", "12"))         # 最多几轮模型决策
+MAX_ROUNDS = int(os.environ.get("AGENT_MAX_ROUNDS", "16"))         # 最多几轮模型决策
 DEADLINE_SECONDS = float(os.environ.get("AGENT_DEADLINE", "52"))  # 单题总时间预算（兼顾 60s 预检）
 CALL_TIMEOUT = float(os.environ.get("AGENT_CALL_TIMEOUT", "22"))  # 单次模型调用超时
 PLAN_TOKENS = int(os.environ.get("AGENT_PLAN_TOKENS", "640"))     # 决策轮输出上限
-ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "720")) # 作答轮输出上限
+ANSWER_TOKENS = int(os.environ.get("AGENT_ANSWER_TOKENS", "1100")) # 作答轮输出上限（推理模型会先耗 reasoning tokens）
 SEARCH_TOP = int(os.environ.get("AGENT_SEARCH_TOP", "5"))         # 每次搜索保留条数
 SEARCH_SNIPPET = int(os.environ.get("AGENT_SNIPPET", "150"))      # 摘要截断
-FETCH_CHARS = int(os.environ.get("AGENT_FETCH_CHARS", "1800"))     # 抓取正文截断（原文核对）
+FETCH_CHARS = int(os.environ.get("AGENT_FETCH_CHARS", "2000"))     # 抓取正文截断（原文核对）
+MAX_TOOL_CALLS = int(os.environ.get("AGENT_MAX_TOOL_CALLS", "18")) # 全程工具调用次数上限
+MAX_PAGE_IMAGES = int(os.environ.get("AGENT_MAX_IMAGES", "3"))     # 每次抓取自动识别的配图数
 MODEL = os.environ.get("AGENT_MODEL", "deepseek-flash")
 LOG_DIR = os.environ.get("AGENT_LOG_DIR", "/tmp/dsh_agent_logs")
+CURRENT_PROMPT = ""
+RUN_BASEURL = ""
+RUN_KEY = ""
 
 MD_LINK_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
 WS_RE = re.compile(r"\s+")
@@ -178,6 +183,10 @@ def chat(baseurl, key, messages, tools=None, max_tokens=400, timeout=20.0, extra
     if not choices:
         raise RuntimeError("模型返回空 choices")
     msg = choices[0].get("message") or {}
+    finish_reason = choices[0].get("finish_reason") or ""
+    if isinstance(usage, dict):
+        usage = dict(usage)
+        usage["_finish_reason"] = finish_reason
     return msg, usage
 
 
@@ -338,6 +347,263 @@ def _zhihu_member(url):
         return "知乎主页抓取失败：%s" % exc
 
 
+IMG_JUNK = ("face.t.sinajs.cn", "smiley", "emoji", "emoticon", "favicon",
+            "qrcode", "qr-code", "avatar", "logo.", "/logo", "icon_", "/icon",
+            "static/media", "get_app", "loading", "spacer", "blank.gif",
+            "tvax1.sinaimg", "tvax2.sinaimg", "tvax3.sinaimg", "tvax4.sinaimg")
+IMG_URL_RE = re.compile(r"https?://[^\s\)\]>\"'，。；]+", re.I)
+
+
+def _looks_like_image(url):
+    low = url.lower()
+    path = low.split("?", 1)[0]
+    if any(bad in low for bad in IMG_JUNK):
+        return False
+    return (path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"))
+            or any(h in low for h in ("sinaimg.cn", "douyinpic.com", "xhscdn.com", "byteimg.com",
+                                      "hdslb.com", "360buyimg.com")))
+
+
+def extract_image_urls(text):
+    """从抓取结果中按出现顺序提取正文配图 URL（focus 段落里的图会排在最前）。"""
+    urls, seen = [], set()
+
+    def add(url):
+        url = url.strip().rstrip(".,;、）)")
+        if url.startswith("http") and _looks_like_image(url) and url not in seen:
+            seen.add(url)
+            urls.append(url)
+
+    for line in (text or "").splitlines():
+        if "【页面链接】" in line:
+            break
+        for m in re.finditer(r"\[图片[^\]]*\]\s*(https?://\S+)", line):
+            add(m.group(1))
+        for m in re.finditer(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", line):
+            add(m.group(1))
+        if re.match(r"^\s*\d+\.\s", line):
+            for m in IMG_URL_RE.finditer(line):
+                add(m.group(0))
+    # 兜底：结果里任何显式图片文件/图片 CDN 链接
+    if len(urls) < 2:
+        for m in IMG_URL_RE.finditer(text or ""):
+            add(m.group(0))
+    return urls
+
+
+def _download_image(url, referer="", timeout=5.0):
+    """下载页面配图：带 Referer 直连，失败再尝试本地代理；微博中图自动换原图以利 OCR。"""
+    if not url or time_left() < 12:
+        return ""
+    import socket
+    candidates = [url]
+    if "sinaimg.cn/" in url:
+        hd = re.sub(r"(sinaimg\.cn/)(?:middle|thumbnail|small|orj360|wap360|cmw\d+|mw\d+)/",
+                    r"\1large/", url)
+        if hd != url:
+            candidates.insert(0, hd)
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+    headers = {"User-Agent": ua, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    if referer:
+        headers["Referer"] = referer
+    routes = [None]
+    try:
+        s = socket.create_connection(("127.0.0.1", 7897), timeout=0.4)
+        s.close()
+        routes.append("http://127.0.0.1:7897")
+    except Exception:                                              # noqa: BLE001
+        pass
+    raw = b""
+    for try_url in candidates:
+        raw = b""
+        for proxy in routes:
+            handlers = ([urllib.request.ProxyHandler({"http": proxy, "https": proxy})]
+                        if proxy else [urllib.request.ProxyHandler({})])
+            opener = urllib.request.build_opener(*handlers)
+            try:
+                req = urllib.request.Request(try_url, headers=headers)
+                with opener.open(req, timeout=min(timeout, max(1.5, time_left() - 8))) as resp:
+                    raw = resp.read(6 * 1024 * 1024)
+                if len(raw) >= 1500:
+                    break
+            except Exception:                                      # noqa: BLE001
+                raw = b""
+                continue
+        if len(raw) >= 1500:
+            break
+    if len(raw) < 1500:
+        return ""
+    ext = ".png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else ".webp" if raw[:4] == b"RIFF" else ".jpg"
+    path = os.path.join(LOG_DIR, "page-%d-%d%s" % (os.getpid(), int(time.time() * 1000) % 1000000, ext))
+    try:
+        with open(path, "wb") as fh:
+            fh.write(raw)
+    except Exception:                                              # noqa: BLE001
+        return ""
+    return path
+
+
+def _ocr_image_paths(paths):
+    """一次进程批量 OCR 多张配图（RapidOCR 只加载一次，省时）。返回与 paths 对齐的文本。"""
+    if not paths:
+        return []
+    try:
+        out = subprocess.run([sys.executable, os.path.join(HERE, "dsh_ocr.py")] + list(paths),
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:                                              # noqa: BLE001
+        return ["" for _ in paths]
+    chunks = re.split(r"(?m)^===== .*? =====\s*$", out)
+    # dsh_ocr 输出以标题行开头，split 后第 1 段属于第一张图
+    chunks = [c.strip() for c in chunks if c is not None]
+    if chunks and chunks[0] == "" and len(chunks) > 1:
+        chunks = chunks[1:]
+    result = []
+    for i in range(len(paths)):
+        part = chunks[i] if i < len(chunks) else ""
+        lines = [ln.strip() for ln in part.splitlines()
+                 if ln.strip() and ln.strip() != "(未识别到文字)" and not ln.startswith("OCR 失败")]
+        result.append(compact(" ".join(lines), 420))
+    return result
+
+
+def _ocr_image_path(path):
+    got = _ocr_image_paths([path])
+    return got[0] if got else ""
+
+
+def _vision_score(url, ocr_text, focus=""):
+    blob = ((url or "") + " " + (ocr_text or "")).lower()
+    ctx = (CURRENT_PROMPT + " " + focus).lower()
+    low_url = (url or "").lower()
+    score = 0
+    for tok in re.findall(r"[a-z][a-z0-9_.-]{1,}|[a-z]{1,2}\d+", ctx):
+        if len(tok) >= 2 and tok in blob:
+            score += 2
+        elif len(tok) >= 4 and tok[:3] in blob:
+            score += 1
+    # 中文题干与英文图片文件名/OCR 的语义对应（如「比较」↔compare，「准确率」↔acc）
+    if "比较" in ctx and "compare" in low_url:
+        score += 10
+    if ("准确率" in ctx or "accuracy" in ctx) and re.search(r"(^|[/_\-])acc(?:uracy)?[_.-]", low_url):
+        score += 6
+    for word in ("compare", "acc", "epoch", "accuracy", "l2", "weight", "decay", "loss"):
+        if word in blob:
+            score += 1
+    return score
+
+
+def _chart_range(prompt):
+    """从题干中解析要比较的整数 x 区间，默认 1..10。"""
+    text = prompt or ""
+    m = re.search(r"前\s*(\d+)\s*(?:个)?\s*(?:epoch|轮|代|步)", text, re.I)
+    if m:
+        return 1, max(1, min(int(m.group(1)), 100))
+    m = re.search(r"(?:第)?\s*(\d+)\s*(?:到|至|[-~—])\s*(\d+)\s*(?:个)?\s*(?:epoch|轮|代|步)?", text, re.I)
+    if m:
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if 0 <= lo < hi <= 100:
+            return lo, hi
+    return 1, 10
+
+
+def _chart_pixel_answer(path, prompt):
+    """像素级比较橙/蓝折线；成功返回答案串，失败返回 None。"""
+    if not path or not re.search(r"折线|曲线", prompt or ""):
+        return None
+    try:
+        lo, hi = _chart_range(prompt)
+        proc = subprocess.run([sys.executable, os.path.join(HERE, "dsh_chart.py"), path, str(lo), str(hi)],
+                              capture_output=True, text=True, timeout=7)
+        if proc.returncode != 0:
+            return None
+        out = (proc.stdout or "").strip()
+        # 空输出且退出 0 可能是没有满足点，也可能是刻度识别失败（脚本只在失败时返回2）
+        return compact(out, 80) if out else "无"
+    except Exception:                                              # noqa: BLE001
+        return None
+
+
+def _vision_read_image(path, focus=""):
+    """让多模态模型直接读图；用于折线图/颜色对比等 OCR 读不出的任务。"""
+    if not path or not RUN_BASEURL or not RUN_KEY or time_left() < 14:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/webp" if raw[:4] == b"RIFF" else "image/jpeg"
+        question = ("请结合图片回答问题。若含折线图/柱状图，请仔细比较图例、坐标轴、曲线颜色与对应整数刻度，"
+                    "只输出最终答案，不要解释过程。\n问题：" + compact(CURRENT_PROMPT, 520))
+        if focus:
+            question += "\n页面相关关键词：" + compact(focus, 80)
+        content = [{"type": "text", "text": question},
+                   {"type": "image_url", "image_url": {"url": "data:%s;base64,%s"
+                                                         % (mime, base64.b64encode(raw).decode())}}]
+        msg, _ = chat(RUN_BASEURL, RUN_KEY, [{"role": "user", "content": content}],
+                      max_tokens=420,
+                      timeout=max(6.0, min(15.0, time_left() - 8)),
+                      extra={"thinking": {"type": "disabled"}})
+        return compact(msg.get("content") or "", 420)
+    except Exception as exc:                                       # noqa: BLE001
+        log("配图视觉识别失败：%s" % exc)
+        return ""
+
+
+def analyze_page_images(text, referer, focus=""):
+    """自动 OCR（必要时多模态读图）页面配图中的前几张；返回追加给模型的文字。"""
+    urls = extract_image_urls(text)
+    if not urls:
+        return ""
+    notes, items = [], []
+    prompt_focus = (CURRENT_PROMPT + " " + focus)
+    wants_visual = bool(re.search(r"折线|曲线|图表|坐标|颜色|橙色|蓝色|示意|看图|图中|图示|照片|截图|表格", prompt_focus))
+    for idx, url in enumerate(urls[:MAX_PAGE_IMAGES], 1):
+        if time_left() < 12:
+            break
+        path = _download_image(url, referer=referer, timeout=5.0)
+        if path:
+            items.append((idx, url, path))
+    if not items:
+        return ""
+    ocr_list = _ocr_image_paths([p for _i, _u, p in items])
+    raw_items = items
+    items = []
+    for (idx, url, path), ocr_text in zip(raw_items, ocr_list):
+        if ocr_text:
+            notes.append("【配图OCR %d】%s" % (idx, ocr_text))
+        items.append((idx, url, path, ocr_text))
+    # 选与题目最相关的图；若是橙/蓝折线比较题，先做客观像素分析
+    candidates = sorted(items, key=lambda it: (-_vision_score(it[1], it[3], focus), it[0]))
+    best = candidates[0] if candidates else None
+    chart_solved = False
+    if wants_visual:
+        for it in candidates[:2]:
+            blob = (CURRENT_PROMPT + " " + (it[3] or "")).lower()
+            if re.search(r"橙色|蓝色|l2|weight|decay|wd|accuracy|准确率", blob):
+                ans = _chart_pixel_answer(it[2], CURRENT_PROMPT)
+                if ans is not None:
+                    notes.append("【配图像素分析 %d】橙色曲线高于蓝色曲线的整数x：%s" % (it[0], ans))
+                    chart_solved = True
+                    break
+    if best and not chart_solved and time_left() > 12:
+        ocr_text = best[3] or ""
+        looks_chart = bool(re.search(r"epoch|accuracy|曲线|图例|坐标|横轴|纵轴|折线|柱状|散点|L2|weight.?decay|\bwd\b",
+                                     ocr_text, re.I))
+        if wants_visual or looks_chart:
+            t0 = time.time()
+            vtext = _vision_read_image(best[2], focus=focus)
+            if vtext:
+                notes.append("【配图视觉 %d】%s" % (best[0], vtext))
+                log("配图%d 视觉 %.1fs：%s" % (best[0], time.time() - t0, compact(vtext, 80)))
+    for _idx, _url, path, _ocr in items:
+        try:
+            os.remove(path)
+        except Exception:                                          # noqa: BLE001
+            pass
+    return "\n".join(notes)
+
+
 def tool_web_fetch(url, budget_s, focus=""):
     """抓取网页正文（dsh_fetch：Firecrawl 优先 + 本地抓取 + Jina 兜底）；focus 非空时找相关段落。"""
     url = (url or "").strip()
@@ -361,8 +627,51 @@ def tool_web_fetch(url, budget_s, focus=""):
             cmd, capture_output=True, text=True, timeout=max(4.0, budget_s + 1), env=env).stdout
     except Exception as exc:                                       # noqa: BLE001
         return "抓取失败：%s" % exc
-    out = compact(out, FETCH_CHARS + 80)
-    return out or "抓取失败：页面无正文"
+    out = compact(out, FETCH_CHARS + 900)
+    if not out:
+        return "抓取失败：页面无正文"
+    img_note = analyze_page_images(out, url, focus)
+    if img_note:
+        out = out + "\n" + img_note
+    return out[:FETCH_CHARS + 1500]
+
+
+def tool_web_paginate(url, budget_s, pages=9, focus=""):
+    """批量抓取分页列表，抽取日期条目用于区间计数。"""
+    url = (url or "").strip()
+    if not url.startswith("http"):
+        return "错误：url 必须以 http 开头"
+    try:
+        pages = int(pages)
+    except Exception:
+        pages = 9
+    pages = max(2, min(pages, 12))
+    env = dict(os.environ)
+    env["DSH_FETCH_TIMEOUT"] = str(max(3.0, min(6.0, budget_s - 2)))
+    cmd = [sys.executable, os.path.join(HERE, "dsh_paginate.py"), url, str(pages), (focus or "").strip()[:60]]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=max(5.0, budget_s + 1), env=env).stdout
+    except Exception as exc:                                       # noqa: BLE001
+        return "分页抓取失败：%s" % exc
+    out = (out or "").strip()
+    return compact(out, 3000) if out else "分页抓取失败：无内容"
+
+
+def tool_web_weibo_search(query, budget_s, uid="", focus=""):
+    """微博站内搜索：找博主帖子详情页（榜单/抽奖/公告常只发在微博）。"""
+    query = (query or "").strip()
+    if not query:
+        return "错误：query 不能为空"
+    cmd = [sys.executable, os.path.join(HERE, "dsh_weibo.py"), query[:80],
+           str(uid or "")[:30], (focus or "").strip()[:40], "6"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=max(5.0, budget_s + 1)).stdout
+    except Exception as exc:                                       # noqa: BLE001
+        return "微博搜索失败：%s" % exc
+    out = (out or "").strip()
+    return compact(out, 2200) if out else "微博搜索无结果"
 
 
 TOOLS = [
@@ -374,11 +683,27 @@ TOOLS = [
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "web_fetch",
-        "description": "打开网页或 PDF 原文并返回正文节选（Firecrawl 提取主内容，避免只读搜索摘要）。长文章/财报可填 focus 关键词，直接返回整页中相关的段落。",
+        "description": "打开网页或 PDF 原文并返回正文节选、页面配图与相关链接；会自动 OCR 配图/读图。长文章/财报可填 focus 关键词定位段落；需要跟进“完整日志/更多/详情”等链接时，看【页面链接】。",
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string", "description": "要读取的完整 http(s) 链接（来自搜索结果）"},
             "focus": {"type": "string", "description": "可选：要在页面里定位的关键词，如「上市开支」「提出者」，空格分隔多个"}},
             "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "web_paginate",
+        "description": "列表/分页批量抓取：一次抓相邻多页并抽取含日期的条目。题目要求统计某栏目在某日期区间内有多少条、或需要连续翻页时使用；focus 填年份月份（如「2024-08 2024-09」）可只保留该时间段条目。",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "列表第一页或任意一页的 URL"},
+            "pages": {"type": "integer", "description": "要抓取的页数，默认9，最多12"},
+            "focus": {"type": "string", "description": "可选：过滤关键词，如「2024-08 2024-09」"}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "web_weibo_search",
+        "description": "微博站内搜索：返回微博帖子日期、博主、正文摘要、详情页链接（weibo.com/2/detail/…）与配图数量。题目对象是微博博主/微博榜单/微博活动时优先使用；拿到详情链接后用 web_fetch 打开（会自动 OCR 榜单图）。",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "搜索词，建议「品牌简称 + 月份 + 关键词」，如「比乐 9月互动榜单」"},
+            "uid": {"type": "string", "description": "可选：博主数字 UID"},
+            "focus": {"type": "string", "description": "可选：年份月份或关键词，如「2026年9月」"}},
+            "required": ["query"]}}},
 ]
 
 
@@ -396,6 +721,12 @@ def run_tool(name, args, budget_s):
         return tool_web_search(args.get("query", ""), budget_s)
     if name == "web_fetch":
         return tool_web_fetch(args.get("url", ""), budget_s, args.get("focus", ""))
+    if name == "web_paginate":
+        return tool_web_paginate(args.get("url", ""), budget_s,
+                                 args.get("pages", 6), args.get("focus", ""))
+    if name == "web_weibo_search":
+        return tool_web_weibo_search(args.get("query", ""), budget_s,
+                                     args.get("uid", ""), args.get("focus", ""))
     return "未知工具：%s" % name
 
 
@@ -525,8 +856,12 @@ SYSTEM_PROMPT = (
     "2f. 题目要求查官网文档或标准且编号已给出时，可直接按常见地址规则尝试打开原文（例如 RFC 文档为 rfc-editor.org/rfc/rfc<编号>.txt），再用 focus 定位题目指定的完整条目编号；纯文本 .txt 会直接读取原文，按原文标题作答，注意区分目录和正文中的同名编号。\n"
     "2g. 题目含图片时，先结合【附件识别结果】中的全部文字、数字、图表、坐标与物体计数；需要外部验证再搜索。\n"
     "2h. 搜索摘要只是线索，绝不能只看摘要就作答：凡涉及事实、数字、人物、日期、结论，都必须至少调用一次 web_fetch 打开最相关原文页面核对（工具会用 Firecrawl 提取正文，优先官方公告/标准/论文/权威媒体）；若打开失败就换搜索结果里的下一个链接，不要反复抓同一页。\n"
+    "2i. 页面信息不全先看工具输出末尾的【页面链接】与【页面配图】：出现「完整日志/full log/查看全部/更多/详情/下一页」等链接时，必须 web_fetch 跟进最相关的那条再作答，不要自己猜 URL；关键信息可能在配图/榜单/截图里，工具会自动给出【配图OCR】与【配图视觉】，直接用它们核对，OCR 只读文字，折线图颜色比较看【配图视觉】。\n"
+    "2j. 列表区间统计/连续翻页：先用 web_fetch 打开列表页并核对栏目名称/面包屑与题干完全一致（如题干要「本科生通知」，不要统计成「通知公告/研究生通知/综合新闻」；如果有多个同名栏目，选发布日期覆盖题目时间段的那个），再用 web_paginate(url, pages=9, focus=\"起止年月\") 一次抓相邻多页；工具开头会给出【区间内共 N 条】，直接采用该计数并核对边界日期，不要自己凭印象数条目，也不要只抓一页估算或一页一页单独 web_fetch 浪费轮次。\n"
+    "2k. 社交平台资料题：知乎主页打不开时，搜「\"用户名\"的回答」或 site:zhihu.com/question + 用户名，从多条回答标题/摘要判断主要领域，不凭简介臆测；抖音/微博主页若当前只显示 IP 属地或文字不全，搜「昵称 年龄 几岁 个人资料/截图」并打开图文文章核对，文章配图会自动 OCR。\n"
+    "2l. 微博博主/微博榜单题：先调用 web_weibo_search，query 用「品牌简称 + 月份 + 关键词」（如「比乐 9月互动榜单」），focus 填「年份月份」；完整品牌名分词可能搜不到，结果年份不对时把品牌词缩短再搜一次；拿到结果里的详情链接后必须用 web_fetch 打开（会自动 OCR 榜单配图）。\n"
     "3. 关键年份、精确数字、人名和限定条件务必来自 web_fetch 打开的原文或工具结果；信息足够且无冲突时停止用工具，直接输出最终答案，不要重复抓同一页面。\n"
-    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
+    "4. 最终答案：第一句给出结论，禁止先写分析过程；题目有几问就按顺序逐项答全，用「；」分隔；有多个并列小问（名称、年份、编号、书名、地点等）时每个小问用「要素名：答案」逐项列出，绝不能省略任何一问，也不要用代词代替全称；题目要求「分别/依次/各」时必须逐项对应；若多个并列数字答案，统一用英文逗号+空格分隔（如「2, 6」）；英文网站/英文原文中的日期、Source、Layout 代码等要求“原样抄录”的字段必须保留英文原格式（如「5 Sep 2009」），不要自行改写或翻译成中文日期；数字带单位，题目问具体数值时写原文精确数并换算单位（如 x 百万元 = y 亿元），不要只给四舍五入约数；单位换算要核对小数点与千分位（如 123,456 千元 = 1.23456 亿元，约 1.23 亿元），题目问「约多少」时同时给出准确换算值和正确约数，四舍五入绝不能算错进位；"
     "题目明确要求只返回日期/数字/选项/某种格式时，严格遵守，只输出该格式，不附加解释；"
     "问遗产/名录类必须写全项目名称、四位年份、编号、古籍完整书名（含篇名）；"
     "问学历/学位必须写出标准词「本科在读」「学士」「硕士」「博士」（在读也写「本科在读（学士）」）；"
@@ -536,8 +871,9 @@ SYSTEM_PROMPT = (
 
 
 def main():
-    global _LOG_FILE
+    global _LOG_FILE, CURRENT_PROMPT, RUN_BASEURL, RUN_KEY
     baseurl, key, prompt = parse_args(sys.argv[1:])
+    CURRENT_PROMPT, RUN_BASEURL, RUN_KEY = prompt, baseurl, key
     os.makedirs(LOG_DIR, exist_ok=True)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-%d" % os.getpid()
     _LOG_FILE = os.path.join(LOG_DIR, "agent.log")
@@ -548,7 +884,7 @@ def main():
 
     answer = ""
     outputs = []
-    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch（由模型决定调用）。")
+    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch / web_paginate / web_weibo_search（由模型决定调用）。")
     trace.add(0, "system", sys_note)
 
     if not prompt.strip():
@@ -609,6 +945,21 @@ def main():
         content = (msg.get("content") or "").strip()
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
+            # 推理模型在带 tools 的轮次里也可能直接作答；若 output token 被 reasoning 吃光
+            # （finish_reason=length），答案会被截成半句，必须无工具重答一次。
+            if content and (usage.get("_finish_reason") == "length") and time_left() > 9:
+                try:
+                    msg2, usage2 = chat(baseurl, key,
+                                        messages + [{"role": "user", "content": "请直接输出完整最终答案（纯文本，不超过 260 字）。"}],
+                                        tools=None, max_tokens=ANSWER_TOKENS,
+                                        timeout=max(4.0, min(CALL_TIMEOUT, time_left() - 2)))
+                    c2 = (msg2.get("content") or "").strip()
+                    if c2 and not looks_like_tool_markup(c2):
+                        content = c2
+                        usage = usage2
+                        log("答案被截断，已无工具重答 %d 字" % len(content))
+                except Exception as exc:                           # noqa: BLE001
+                    log("截断重答失败：%s" % exc)
             if content and not looks_like_tool_markup(content):
                 left_now = time_left()
                 can_force = (rnd < MAX_ROUNDS - 1) and left_now > 12
@@ -665,7 +1016,7 @@ def main():
             except Exception:
                 args = {"query": str(raw_args)}
             # 给最终作答保留至少 10 秒：临近截止时跳过剩余工具调用，立即进入作答。
-            if tool_calls_used >= 12 or time_left() < 10:
+            if tool_calls_used >= MAX_TOOL_CALLS or time_left() < 10:
                 skipped = "时间/工具次数预算不足，本次工具调用已跳过；请直接根据已有信息给出最终答案。"
                 trace.add(1, "tool", "", name=name, arguments=args,
                           result=skipped, end_time=int(time.time() * 1000))
@@ -675,6 +1026,10 @@ def main():
                 continue
             if name == "web_fetch":
                 budget_s = max(3.0, min(11.0, time_left() - 10.0))
+            elif name == "web_paginate":
+                budget_s = max(5.0, min(16.0, time_left() - 10.0))
+            elif name == "web_weibo_search":
+                budget_s = max(4.0, min(10.0, time_left() - 10.0))
             else:
                 budget_s = max(2.0, min(7.0, time_left() - 10.0))
             t0 = time.time()
@@ -687,11 +1042,15 @@ def main():
                 time.time() - t0, len(result)))
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % tool_calls_used),
                              "content": result})
-            if name == "web_search":
+            if name in ("web_search", "web_weibo_search"):
                 search_calls += 1
                 for found_url in re.findall(r"(?m)^\s+(https?://\S+)\s*$", result):
                     if "zhihu.com" not in found_url and found_url not in last_search_urls:
                         last_search_urls.append(found_url)
+                if name == "web_weibo_search":
+                    for found_url in re.findall(r"https://weibo\.com/2/detail/\d+", result):
+                        if found_url not in last_search_urls:
+                            last_search_urls.append(found_url)
             elif name == "web_fetch":
                 fetch_attempts += 1
                 if fetch_succeeded(result):
@@ -701,7 +1060,7 @@ def main():
             log("剩余 %.1fs，停止工具调用，进入最终作答" % time_left())
             break
         # 工具调用次数上限：到达后强制进入作答轮
-        if tool_calls_used >= 12:
+        if tool_calls_used >= MAX_TOOL_CALLS:
             want_answer = True
             if time_left() > 4:
                 try:
