@@ -82,6 +82,7 @@ stdout 会输出一对 `<hb_result>...</hb_result>`，其中 JSON 含：
 `AGENT_LOG_DIR`（默认 `/tmp/dsh_agent_logs`）。
 Firecrawl 凭据：`FIRECRAWL_API_KEY` 环境变量，或写到 `/root/.firecrawl_key` / `~/.firecrawl_key`；
 可选 `FIRECRAWL_API_URL` 指向自建实例。
+Tavily 搜索凭据：`TAVILY_API_KEY` 环境变量，或写到 `/root/.tavily_key` / `~/.tavily_key`（key 不进仓库）；未配置时自动跳过该通道。
 
 ### 本地加难自测
 

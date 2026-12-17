@@ -183,6 +183,21 @@ def trip(name, reason):
           % (name, reason, int(DDG_COOLDOWN)), file=sys.stderr)
 
 
+def tavily_key():
+    key = (os.environ.get("TAVILY_API_KEY") or os.environ.get("TAVILY_KEY") or "").strip()
+    if key:
+        return key
+    for path in ("/root/.tavily_key", os.path.expanduser("~/.tavily_key")):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                value = fh.read().strip()
+            if value:
+                return value
+        except Exception:                                          # noqa: BLE001
+            continue
+    return ""
+
+
 def firecrawl_search(opener, query, timeout):
     """Firecrawl 搜索主力通道：结果质量高、带真实链接与摘要，失败自动让位给其他通道。"""
     rows = dsh_firecrawl.search(query, limit=MAX_PER_CHANNEL + 2, timeout=timeout)
@@ -191,6 +206,46 @@ def firecrawl_search(opener, query, timeout):
         row["snippet"] = clean(row.get("snippet") or "")
         row["time"] = parse_time(row.get("time") or "") or row.get("time") or ""
     return [row for row in rows if row.get("url") and len(row.get("title") or "") >= 2]
+
+
+def tavily_search(opener, query, timeout):
+    """Tavily 搜索：稳定返回相关网页与摘要，走 JSON API；无 key 时跳过。"""
+    key = tavily_key()
+    if not key:
+        return []
+    payload = json.dumps({
+        "api_key": key,
+        "query": query,
+        "search_depth": "basic",
+        "max_results": MAX_PER_CHANNEL + 3,
+        "include_answer": False,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request("https://api.tavily.com/search", data=payload,
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": UA},
+                                 method="POST")
+    try:
+        with opener.open(req, timeout=max(1.5, float(timeout))) as resp:
+            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+    except Exception:                                              # noqa: BLE001
+        return []
+    out = []
+    for item in (data.get("results") or []):
+        url = (item.get("url") or "").strip()
+        title = clean(item.get("title") or "")
+        content = clean(item.get("content") or "")
+        if not url.startswith("http") or len(title) < 2:
+            continue
+        out.append({
+            "channel": "tavily",
+            "title": title,
+            "url": url,
+            "time": parse_time(content or "") or "",
+            "snippet": content[:520],
+            "source": "tavily.com",
+            "fetchable": True,
+        })
+    return out
 
 
 def google_news(opener, query, timeout):
@@ -554,7 +609,8 @@ def github_search(opener, query, timeout):
 
 # 通道 → (处理函数, 线路)。
 # DDG 固定走代理：本机直连 000、代理才 202；360 固定走直连：代理 IP 被反爬拦成 302。
-CHANNELS = (("firecrawl", firecrawl_search, "auto"),
+CHANNELS = (("tavily", tavily_search, "auto"),
+            ("firecrawl", firecrawl_search, "auto"),
             ("google-news", google_news, "auto"),
             ("bing-news", bing_news, "auto"),
             ("360-web", news360, "direct"),
@@ -562,8 +618,8 @@ CHANNELS = (("firecrawl", firecrawl_search, "auto"),
             ("ddg", ddg_html, "proxy"),
             ("github", github_search, "auto"))
 
-# 展示时的通道优先级：Firecrawl 综合网页 > 中文网页 > 新闻 > 百科 > 技术。
-CHANNEL_RANK = ("firecrawl", "360-web", "ddg", "bing-news", "google-news",
+# 展示时的通道优先级：Tavily/Firecrawl 综合网页 > 中文网页 > 新闻 > 百科 > 技术。
+CHANNEL_RANK = ("tavily", "firecrawl", "360-web", "ddg", "bing-news", "google-news",
                 "wiki", "github")
 
 
