@@ -42,10 +42,15 @@ FETCH_CHARS = int(os.environ.get("AGENT_FETCH_CHARS", "2000"))     # 抓取正�
 MAX_TOOL_CALLS = int(os.environ.get("AGENT_MAX_TOOL_CALLS", "18")) # 全程工具调用次数上限
 MAX_PAGE_IMAGES = int(os.environ.get("AGENT_MAX_IMAGES", "3"))     # 每次抓取自动识别的配图数
 MODEL = os.environ.get("AGENT_MODEL", "deepseek-flash")
+VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", MODEL)
 LOG_DIR = os.environ.get("AGENT_LOG_DIR", "/tmp/dsh_agent_logs")
 CURRENT_PROMPT = ""
 RUN_BASEURL = ""
 RUN_KEY = ""
+EVIDENCE_NOTES = []
+PLAN_STATE = {}
+PROGRESS_STATE = {}
+IMAGE_CACHE = {}
 
 MD_LINK_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
 WS_RE = re.compile(r"\s+")
@@ -214,6 +219,11 @@ def tool_web_search(query, budget_s):
         opener = searcher.build_opener()
         rows = searcher.run_channels(opener, query)
         rows = searcher.dedup(rows)
+        if not rows:
+            # 搜索无结果时用更短、更少限定的关键词重试一次（常见于引号、长限定词）。
+            simple = " ".join(re.sub(r"[\"'“”‘’()（）]+", " ", query).split()[:4])
+            if simple and simple != query:
+                rows = searcher.dedup(searcher.run_channels(opener, simple))
     except Exception as exc:                                       # noqa: BLE001
         return "搜索失败：%s" % exc
     if not rows:
@@ -296,22 +306,31 @@ def extract_image_urls(text):
 
 
 def _download_image(url, referer="", timeout=5.0):
-    """下载页面配图：带 Referer 直连，失败再尝试本地代理；微博中图自动换原图以利 OCR。"""
+    """下载页面配图：按原 URL 直连，失败时尝试常见尺寸与 Referer 变体。"""
     if not url or time_left() < 12:
         return ""
     import socket
     candidates = [url]
+    # 某些 CDN 的缩略图/不同尺寸路径可用性不同：原图失败时再试常见变体。
     if "sinaimg.cn/" in url:
-        hd = re.sub(r"(sinaimg\.cn/)(?:middle|thumbnail|small|orj360|wap360|cmw\d+|mw\d+)/",
-                    r"\1large/", url)
-        if hd != url:
-            candidates.insert(0, hd)
+        for pat, rep in ((r"(sinaimg\.cn/)(?:cmw\d+|mw\d+|orj\d+|wap\d+)/", r"\1large/"),
+                         (r"(sinaimg\.cn/)(?:large|original|bmiddle)/", r"\1cmw960/")):
+            alt = re.sub(pat, rep, url)
+            if alt != url and alt not in candidates:
+                candidates.append(alt)
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-    headers = {"User-Agent": ua, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
-               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
-    if referer:
-        headers["Referer"] = referer
+    referers = [referer] if referer else []
+    try:
+        host = urllib.parse.urlparse(url).netloc
+        referers.append("https://%s/" % host)
+        if "sinaimg.cn" in host:
+            referers.append("https://weibo.com/")
+    except Exception:                                              # noqa: BLE001
+        pass
+    referers.append("")
+    seen_ref = set()
+    referers = [r for r in referers if not (r in seen_ref or seen_ref.add(r))]
     routes = [None]
     try:
         s = socket.create_connection(("127.0.0.1", 7897), timeout=0.4)
@@ -320,24 +339,34 @@ def _download_image(url, referer="", timeout=5.0):
     except Exception:                                              # noqa: BLE001
         pass
     raw = b""
+    last_err = ""
     for try_url in candidates:
-        raw = b""
-        for proxy in routes:
-            handlers = ([urllib.request.ProxyHandler({"http": proxy, "https": proxy})]
-                        if proxy else [urllib.request.ProxyHandler({})])
-            opener = urllib.request.build_opener(*handlers)
-            try:
-                req = urllib.request.Request(try_url, headers=headers)
-                with opener.open(req, timeout=min(timeout, max(1.5, time_left() - 8))) as resp:
-                    raw = resp.read(6 * 1024 * 1024)
-                if len(raw) >= 1500:
-                    break
-            except Exception:                                      # noqa: BLE001
-                raw = b""
-                continue
+        if time_left() < 13:
+            break
+        for ref in referers:
+            headers = {"User-Agent": ua, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+                       "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+            if ref:
+                headers["Referer"] = ref
+            for proxy in routes:
+                handlers = ([urllib.request.ProxyHandler({"http": proxy, "https": proxy})]
+                            if proxy else [urllib.request.ProxyHandler({})])
+                opener = urllib.request.build_opener(*handlers)
+                try:
+                    req = urllib.request.Request(try_url, headers=headers)
+                    with opener.open(req, timeout=min(timeout, max(1.5, time_left() - 8))) as resp:
+                        raw = resp.read(8 * 1024 * 1024)
+                    if len(raw) >= 1500:
+                        break
+                except Exception as exc:                           # noqa: BLE001
+                    last_err = str(exc)
+                    raw = b""
+            if len(raw) >= 1500:
+                break
         if len(raw) >= 1500:
             break
     if len(raw) < 1500:
+        log("配图下载失败（%s）：%s" % (compact(last_err, 80), compact(url, 100)))
         return ""
     ext = ".png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else ".webp" if raw[:4] == b"RIFF" else ".jpg"
     path = os.path.join(LOG_DIR, "page-%d-%d%s" % (os.getpid(), int(time.time() * 1000) % 1000000, ext))
@@ -390,28 +419,35 @@ def _vision_score(url, ocr_text, focus=""):
 
 
 def _vision_read_image(path, focus="", timeout_limit=None):
-    """让多模态模型直接读图；用于折线图/颜色对比等 OCR 读不出的任务。"""
+    """让多模态模型直接读图：先抄录图中证据，再回答问题。"""
     if not path or not RUN_BASEURL or not RUN_KEY or time_left() < 14:
         return ""
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
         mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/webp" if raw[:4] == b"RIFF" else "image/jpeg"
-        question = ("请结合图片回答问题。若含折线图/柱状图，请仔细比较图例、坐标轴、曲线颜色与对应整数刻度，"
-                    "只输出最终答案，不要解释过程。\n问题：" + compact(CURRENT_PROMPT, 520))
+        question = (
+            "请阅读这张网页配图并回答问题。只依据图片中真实可见的信息。\n"
+            "输出格式：\n"
+            "结论：<直接给出题目答案；若题目要求只输出特定格式，这里也严格遵守>\n"
+            "依据：<先说明图片类型并抄录标题、图例、坐标轴、单位、关键文字和表格；"
+            "如果是折线图或柱状图，先确认每条曲线/柱子的颜色与图例、横纵轴刻度，"
+            "再逐个核对横轴整数刻度上的数值或高低关系；看不清或图中没有的信息写“无法辨认”，不要猜>\n"
+            "问题：" + compact(CURRENT_PROMPT, 520)
+        )
         if focus:
             question += "\n页面相关关键词：" + compact(focus, 80)
         content = [{"type": "text", "text": question},
                    {"type": "image_url", "image_url": {"url": "data:%s;base64,%s"
                                                          % (mime, base64.b64encode(raw).decode())}}]
-        v_timeout = max(6.0, min(15.0, time_left() - 8))
+        v_timeout = max(6.0, min(18.0, time_left() - 8))
         if timeout_limit is not None:
             v_timeout = min(v_timeout, max(4.0, float(timeout_limit)))
         msg, _ = chat(RUN_BASEURL, RUN_KEY, [{"role": "user", "content": content}],
-                      max_tokens=420,
+                      max_tokens=1000,
                       timeout=v_timeout,
-                      extra={"thinking": {"type": "disabled"}})
-        return compact(msg.get("content") or "", 420)
+                      extra={"model": VISION_MODEL, "thinking": {"type": "disabled"}})
+        return compact(msg.get("content") or "", 1000)
     except Exception as exc:                                       # noqa: BLE001
         log("配图视觉识别失败：%s" % exc)
         return ""
@@ -468,6 +504,29 @@ def tool_web_fetch(url, budget_s, focus=""):
     url = (url or "").strip()
     if not url.startswith("http"):
         return "错误：url 必须以 http 开头"
+    if _looks_like_image(url):
+        if url in IMAGE_CACHE:
+            return IMAGE_CACHE[url] + "\n（该图片已分析过，请直接使用以上结果，不要重复抓取。）"
+        img_budget = max(4.0, min(15.0, budget_s))
+        path = _download_image(url, referer="", timeout=img_budget)
+        if not path:
+            return "图片抓取失败：下载被拒绝或超时。可以换搜索结果中的网页链接，由网页配图分析流程读取。"
+        notes = []
+        try:
+            ocr = _ocr_image_path(path)
+            if ocr:
+                notes.append("【图片文字】" + ocr)
+            vis = _vision_read_image(path, focus=focus, timeout_limit=max(4.0, img_budget - 1.0))
+            if vis:
+                notes.append("【图片视觉】" + vis)
+        finally:
+            try:
+                os.remove(path)
+            except Exception:                                      # noqa: BLE001
+                pass
+        result = "\n".join(notes)[:1800] if notes else "图片已下载，但未识别出文字或视觉内容。"
+        IMAGE_CACHE[url] = result
+        return result
     if "zhihu.com" in url:
         got = _zhihu_member(url)
         if got:
@@ -560,7 +619,71 @@ def tool_web_weibo_search(query, budget_s, uid="", focus=""):
     return compact(out, 2400) if out and "失败" not in out else (out or "微博搜索无结果")
 
 
+def tool_plan_next_searches(gaps, queries):
+    """结构化规划工具：模型把信息缺口和下一轮候选查询显式写下来。"""
+    if isinstance(gaps, str):
+        gaps = [gaps]
+    if isinstance(queries, str):
+        queries = [queries]
+    gaps = [compact(str(g), 160) for g in (gaps or []) if str(g).strip()][:8]
+    queries = [compact(str(q), 120) for q in (queries or []) if str(q).strip()][:8]
+    PLAN_STATE["gaps"] = gaps
+    PLAN_STATE["queries"] = queries
+    lines = ["已记录检索计划。"]
+    if gaps:
+        lines.append("信息缺口：\n" + "\n".join("- " + g for g in gaps))
+    if queries:
+        lines.append("候选查询（按优先级）：\n" + "\n".join("%d. %s" % (i, q) for i, q in enumerate(queries, 1)))
+    lines.append("现在用 web_search / web_fetch / web_weibo_search 等工具执行最关键的下一项；已有证据足够时直接给出答案。")
+    return "\n".join(lines)
+
+
+def tool_evidence_note(fact, source="", confidence=""):
+    """记录一条经过原文核实的事实和来源，方便后续综合与复查。"""
+    fact = compact(str(fact or ""), 500)
+    if not fact:
+        return "证据内容为空，请填写从原文核实的事实。"
+    source = compact(str(source or ""), 300)
+    EVIDENCE_NOTES.append({"fact": fact, "source": source, "confidence": compact(str(confidence or ""), 30)})
+    return "已记录证据 #%d：%s%s" % (
+        len(EVIDENCE_NOTES), fact, ("（来源：%s）" % source) if source else "")
+
+
+def tool_analyze_progress(status="", missing="", next_step=""):
+    """让模型显式判断当前证据是否足以作答，并输出缺失项。"""
+    status = (status or "").strip().lower()
+    if status not in ("sufficient", "insufficient", "mismatched"):
+        status = "insufficient"
+    PROGRESS_STATE.update({"status": status, "missing": compact(str(missing or ""), 300),
+                           "next_step": compact(str(next_step or ""), 300)})
+    label = {"sufficient": "证据已足够", "insufficient": "证据不足",
+             "mismatched": "当前检索方向不匹配"}[status]
+    lines = ["进度评估：" + label]
+    if missing:
+        lines.append("仍缺：" + PROGRESS_STATE["missing"])
+    if next_step:
+        lines.append("下一步：" + PROGRESS_STATE["next_step"])
+    if status == "mismatched":
+        lines.append("请换个角度重写查询：换关键词/语言、换信息来源，或打开搜索结果中更相关的原文，不要重复刚才的查询。")
+    elif status == "insufficient":
+        lines.append("请优先补齐缺失信息；如果连续两轮仍找不到，改用不同来源或关键词。")
+    else:
+        lines.append("请逐项确认题目所有小问都有原文证据，然后直接输出最终答案。")
+    if EVIDENCE_NOTES:
+        lines.append("当前证据表：")
+        for i, item in enumerate(EVIDENCE_NOTES[-8:], max(1, len(EVIDENCE_NOTES) - 7)):
+            lines.append("%d. %s%s" % (i, item["fact"], ("（来源：%s）" % item["source"]) if item["source"] else ""))
+    return "\n".join(lines)
+
+
 TOOLS = [
+    {"type": "function", "function": {
+        "name": "plan_next_searches",
+        "description": "复杂问题或多跳问题的检索规划：把当前信息缺口和下一轮候选搜索词写出来。只做规划，不返回网页内容；简单问题可直接搜索。",
+        "parameters": {"type": "object", "properties": {
+            "gaps": {"type": "array", "items": {"type": "string"}, "description": "当前尚未确认的信息缺口"},
+            "queries": {"type": "array", "items": {"type": "string"}, "description": "下一轮候选搜索词，按优先级排序"}},
+            "required": ["gaps", "queries"]}}},
     {"type": "function", "function": {
         "name": "web_search",
         "description": "网页搜索，仅返回线索（标题、短摘要、链接）。下一步用 web_fetch 打开相关原文核对。query 用简洁关键词。",
@@ -569,7 +692,7 @@ TOOLS = [
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "web_fetch",
-        "description": "打开网页或 PDF 并返回正文节选、页面配图和相关链接；会自动 OCR 配图并调用视觉模型理解图片。可用 focus 关键词定位长文中的相关段落。",
+        "description": "打开网页、PDF 或图片并返回正文节选、页面配图和相关链接；会自动 OCR 配图并调用视觉模型理解图片。可用 focus 关键词定位长文中的相关段落。",
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string", "description": "要读取的完整 http(s) 链接"},
             "focus": {"type": "string", "description": "可选：用于定位段落的关键词，空格分隔多个"}},
@@ -590,7 +713,26 @@ TOOLS = [
             "uid": {"type": "string", "description": "可选：博主数字 UID"},
             "focus": {"type": "string", "description": "可选：时间或关键词"}},
             "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "evidence_note",
+        "description": "记录一条已从原文核实的事实及其来源 URL/页面标题；最终作答前用它整理证据，避免把搜索摘要当成事实。",
+        "parameters": {"type": "object", "properties": {
+            "fact": {"type": "string", "description": "从页面核实到的具体事实或数值"},
+            "source": {"type": "string", "description": "来源 URL 或页面标题"},
+            "confidence": {"type": "string", "description": "可选：high/medium/low"}},
+            "required": ["fact"]}}},
+    {"type": "function", "function": {
+        "name": "analyze_progress",
+        "description": "判断当前检索进度：证据是 sufficient（足够）/ insufficient（不足）/ mismatched（方向不匹配），并列出缺失信息与下一步。准备作答前或连续搜不到时调用。",
+        "parameters": {"type": "object", "properties": {
+            "status": {"type": "string", "enum": ["sufficient", "insufficient", "mismatched"]},
+            "missing": {"type": "string", "description": "尚未确认的信息；没有可留空"},
+            "next_step": {"type": "string", "description": "下一步检索或作答建议"}},
+            "required": ["status"]}}},
 ]
+
+
+THINK_TOOLS = ("plan_next_searches", "evidence_note", "analyze_progress")
 
 
 def fetch_succeeded(result):
@@ -603,6 +745,12 @@ def fetch_succeeded(result):
 
 
 def run_tool(name, args, budget_s):
+    if name == "plan_next_searches":
+        return tool_plan_next_searches(args.get("gaps", []), args.get("queries", []))
+    if name == "evidence_note":
+        return tool_evidence_note(args.get("fact", ""), args.get("source", ""), args.get("confidence", ""))
+    if name == "analyze_progress":
+        return tool_analyze_progress(args.get("status", ""), args.get("missing", ""), args.get("next_step", ""))
     if name == "web_search":
         return tool_web_search(args.get("query", ""), budget_s)
     if name == "web_fetch":
@@ -664,10 +812,11 @@ def read_attachments(prompt, baseurl, key):
                 mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
                 # 不要附带整道复杂题目：模型会陷入长推理把 max_tokens 耗尽，content 变空。
                 ask = (
-                    "观察图片，逐一数出画面中每个独立物体（包括虚化、半透明、背景或部分遮挡的物体），"
-                    "不要把独立物体当成倒影；若图中含文字、数字、表格、图表、地图、公式或选项，"
-                    "请完整抄录标题、单位、图例、坐标轴、数据标签和关键标注；"
-                    "最后输出：物体、总数、全部文字、可用于搜索的关键词。"
+                    "观察图片并输出可见信息：若是照片/场景，逐一数出每个独立物体（包括虚化、半透明、背景或部分遮挡的物体），"
+                    "不要把独立物体当倒影；若图中含文字、数字、表格、图表、地图、公式或选项，"
+                    "完整抄录标题、单位、图例、坐标轴、数据标签和关键标注；若是折线图/柱状图，"
+                    "先确认每条曲线的颜色和图例，再逐个列出横轴刻度上各曲线的数值或高低关系。"
+                    "看不清的写无法辨认，不要猜测。最后输出：物体、总数、全部文字、图表数据、可用于搜索的关键词。"
                 )
                 parts = [{"type": "text", "text": ask},
                          {"type": "image_url",
@@ -734,25 +883,29 @@ def scrub_keys(text, key):
 SYSTEM_PROMPT = (
     "你是一个具备网页检索、浏览与多模态理解能力的通用 Agent。你的任务是自主规划检索步骤、调用工具核实事实，并直接回答用户的问题。\n"
     "工作方式：\n"
-    "1. 先理解问题及其全部限定条件，拆解需要查证的事实；查询时从不同角度、不同语言或不同来源交叉检索，不要把同一组关键词反复搜。\n"
-    "2. web_search 返回的标题和摘要只用于发现线索。涉及事实、数字、日期、人物、引文或结论时，必须用 web_fetch 打开最相关的原始页面核对；需要翻页或统计区间列表时用 web_paginate，需要站内检索时用对应工具。\n"
-    "3. 阅读工具输出时自行判断信息是否足以回答：关注页面正文、表格、PDF、配图 OCR 和配图视觉结果；若信息不全或页面有下一页、详情、原文链接，继续跟进。不同来源冲突时，以原始来源、官方发布或权威原文为准。\n"
-    "4. 工具只是获取信息的渠道；所有语义理解、事实判断、筛选和答案组织都由你完成，不要机械拼接网页片段。\n"
-    "5. 信息足够时停止调用工具，直接输出回答；不要重复打开同一页面或在已经明确的问题上循环。\n"
+    "1. 先理解问题及全部限定条件，拆成需要查证的事实。复杂或多跳问题先调用 plan_next_searches 写下信息缺口和下一轮候选搜索词；简单问题可直接搜索。\n"
+    "2. web_search 返回的标题和摘要只是线索，不能作为最终依据。涉及事实、数字、日期、人物、引文或结论时，必须用 web_fetch 打开最相关的原始页面核对；需要翻页或统计区间列表时用 web_paginate，需要站内检索时用对应工具。\n"
+    "3. 阅读页面后，用 evidence_note 记录已从原文核实的关键事实和来源 URL。关注正文、表格、PDF、配图 OCR 和配图视觉结果；若信息不全或页面有下一页、详情、原文链接，继续跟进。若工具已返回【配图视觉】或【图片视觉】的结论且图片就是题目所问的图，直接采用该结论，不要反复抓同一张图。不同来源冲突时，以原始来源、官方发布或权威原文为准。\n"
+    "4. 每轮检索后可用 analyze_progress 判断当前证据状态：sufficient（足够）/ insufficient（不足）/ mismatched（方向不匹配）。不足时补齐缺失信息；不匹配时换关键词、换语言或换来源，不重复同一查询；足够时停止调用工具，直接作答。\n"
+    "5. 工具只是获取信息的渠道；所有语义理解、事实判断、筛选和答案组织都由你完成，不要机械拼接网页片段。\n"
+    "6. 信息足够时停止调用工具，不要重复打开同一页面或在已经明确的问题上循环。\n"
     "回答要求：\n"
     "- 第一句直接给出结论或答案，然后按题目顺序逐项答全；题目有几问就答几问，不省略、不用代词代替全称。\n"
     "- 只依据工具结果和题目已知信息；找不到信息时基于现有证据给出最可能的明确答案，不要只回“无法确定”。\n"
     "- 题目要求原样抄录、只返回特定格式或指定语言时，严格遵守原格式与字符（包括空格、大小写、日期格式），不要改写或翻译；数字保留原文精确度和单位，需要换算时写清结果。\n"
+    "- 人名、机构名、奖项名等专有名词必须来自原文或官方页面；英文拼写对应的中文名若无权威中文来源，不要凭拼音自行猜字。\n"
     "- 只回答题目所问，语言简洁，不用 Markdown，不写分析过程；除非题目要求，不额外补充背景。不超过 260 字。\n"
 )
 
 
 def main():
     global _LOG_FILE, CURRENT_PROMPT, RUN_BASEURL, RUN_KEY, DEADLINE_SECONDS
+    global EVIDENCE_NOTES, PLAN_STATE, PROGRESS_STATE, IMAGE_CACHE
     baseurl, key, prompt = parse_args(sys.argv[1:])
     if not os.environ.get("AGENT_DEADLINE"):
         DEADLINE_SECONDS = 52.0 if MD_LINK_RE.search(prompt) else 168.0
     CURRENT_PROMPT, RUN_BASEURL, RUN_KEY = prompt, baseurl, key
+    EVIDENCE_NOTES, PLAN_STATE, PROGRESS_STATE, IMAGE_CACHE = [], {}, {}, {}
     os.makedirs(LOG_DIR, exist_ok=True)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-%d" % os.getpid()
     _LOG_FILE = os.path.join(LOG_DIR, "agent.log")
@@ -763,7 +916,8 @@ def main():
 
     answer = ""
     outputs = []
-    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch / web_paginate / web_weibo_search（由模型决定调用）。")
+    sys_note = (SYSTEM_PROMPT + "\n【可用工具】web_search / web_fetch / web_paginate / web_weibo_search / "
+                "plan_next_searches / evidence_note / analyze_progress（由模型决定调用）。")
     trace.add(0, "system", sys_note)
 
     if not prompt.strip():
@@ -789,6 +943,8 @@ def main():
 
     # 第 1 步：工具调用循环
     tool_calls_used = 0
+    think_calls_used = 0
+    ready_to_answer = False
     search_calls = 0
     fetch_attempts = 0
     fetch_ok_count = 0
@@ -802,7 +958,7 @@ def main():
             log("预算耗尽（剩余 %.1fs），退出循环" % left)
             break
         timeout = max(4.0, min(CALL_TIMEOUT, left - 2))
-        want_answer = (rnd == MAX_ROUNDS - 1) or (left < 8)
+        want_answer = ready_to_answer or (rnd == MAX_ROUNDS - 1) or (left < 8)
         try:
             msg, usage = chat(baseurl, key, messages,
                               tools=None if want_answer else TOOLS,
@@ -913,13 +1069,18 @@ def main():
                 budget_s = max(2.0, min(7.0, time_left() - 10.0))
             t0 = time.time()
             result = run_tool(name, args, budget_s)
-            tool_calls_used += 1
+            if name in THINK_TOOLS:
+                think_calls_used += 1
+                tool_label = "思考%d" % think_calls_used
+            else:
+                tool_calls_used += 1
+                tool_label = "#%d" % tool_calls_used
             trace.add(1, "tool", "", name=name, arguments=args,
                       result=compact(result, 400), end_time=int(time.time() * 1000))
-            log("工具 #%d %s %s → %.1fs %d 字" % (
-                tool_calls_used, name, compact(json.dumps(args, ensure_ascii=False), 80),
+            log("工具 %s %s %s → %.1fs %d 字" % (
+                tool_label, name, compact(json.dumps(args, ensure_ascii=False), 80),
                 time.time() - t0, len(result)))
-            messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % tool_calls_used),
+            messages.append({"role": "tool", "tool_call_id": tc.get("id") or ("call-%d" % (tool_calls_used + think_calls_used + 1)),
                              "content": result})
             if name in ("web_search", "web_weibo_search"):
                 search_calls += 1
@@ -934,6 +1095,8 @@ def main():
                 fetch_attempts += 1
                 if fetch_succeeded(result):
                     fetch_ok_count += 1
+            elif name == "analyze_progress" and PROGRESS_STATE.get("status") == "sufficient" and fetch_ok_count > 0:
+                ready_to_answer = True
         # 给最终作答留足时间，不在截止前继续开新轮工具。
         if time_left() < 10:
             log("剩余 %.1fs，停止工具调用，进入最终作答" % time_left())

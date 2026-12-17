@@ -10,10 +10,14 @@
    │
    ├─ 附件处理：下载 → OCR + 多模态读图（提取物体数量/文字/数字，合并后交给主模型）
    │
-   └─ ReAct 循环（最多 12 轮 / 12 次工具调用 / 52 s 预算）
+   └─ ReAct 循环（最多 16 轮 / 18 次实际工具调用 / 168 s 预算）
         ├─ 模型决策：直接作答，或调用工具
-        ├─ web_search(query)            ← Firecrawl 主力 + 多通道并发检索
-        ├─ web_fetch(url, focus?)       ← Firecrawl 提取原文；长文 focus 定位段落
+        ├─ plan_next_searches            ← 模型写信息缺口与下一轮候选查询
+        ├─ web_search(query)             ← Firecrawl 主力 + 多通道并发检索
+        ├─ web_fetch(url, focus?)        ← 读取网页 / PDF / 图片原文；长文 focus 定位段落
+        ├─ web_paginate / web_weibo_search
+        ├─ evidence_note                 ← 记录已核实事实与来源 URL
+        ├─ analyze_progress              ← 判断 sufficient / insufficient / mismatched
         └─ 预算用尽 → 强制纯文本作答（即使模型想继续调工具）
    │
    └─ 输出 answer.txt + trace.jsonl，并在 stdout 打印 <hb_result>{...}</hb_result>
@@ -21,17 +25,17 @@
 
 关键设计：
 
-- **模型自主决策**：没有任何题目标题/答案的硬编码，换一套题同样工作；
-- **不只停留在搜索摘要**：搜索只给线索；Agent 会强制自己至少用 `web_fetch` 打开最相关原文核对，若模型仍想直接作答，先提醒一次，必要时自动抓取搜索结果原文回填；
-- **Firecrawl 主力**：`web_search` 优先用 Firecrawl Search（真实链接 + 抓取友好摘要），`web_fetch` 对普通网页优先用 Firecrawl Scrape 提取主内容（渲染 JS、去导航、抗反爬），失败再自动回退本地抓取 / pdftotext / Jina Reader；Key 从 `FIRECRAWL_API_KEY` 或 `~/.firecrawl_key`、`/root/.firecrawl_key` 读取，绝不进仓库；
-- **省 Token**：每次搜索只回填前 5 条结果的标题 + 150 字摘要 + 链接（约 1.7k 字符），
-  页面正文默认抓 1800 字并用 `focus` 做段内检索，不把整篇长文塞进上下文；
-- **省时间**：搜索通道并发（总闸门 7s，慢通道到点即丢），Firecrawl 抓取单页超时 11s，整题总预算 52s（平台单题限时 180s）；
-- **稳定性**：模型网关偶发 502/503 或超时时自动退避重试一次；工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；
-  输出前对 key 做脱敏；`--model` 参数会覆盖默认模型名；
-- **多模态**：图片先用 OCR，再调用多模态模型提取「物体/数量/文字/搜索词」，并补充抄录图表、表格、坐标轴、图例与数据标签；
+- **模型自主决策**：没有题目标题/答案的硬编码，换一套题同样工作；
+- **显式规划与检索反思**：模型可用 `plan_next_searches` 拆解信息缺口，用 `analyze_progress` 判断“证据足够 / 不足 / 方向不匹配”，不匹配时换关键词、语言或来源，避免重复搜同一查询；
+- **证据工作区**：模型用 `evidence_note` 把原文核实的事实与来源记成证据表，最后按证据作答，不机械拼接网页片段；
+- **不只停留在搜索摘要**：搜索只给线索，涉及事实时用 `web_fetch` 打开原文；若模型仍想凭摘要作答，先提醒一次，必要时自动抓取搜索结果原文回填；
+- **Firecrawl 主力**：`web_search` 优先用 Firecrawl Search，`web_fetch` 优先用 Firecrawl Scrape 提取主内容，失败再回退本地抓取 / pdftotext / Jina Reader；Key 从 `FIRECRAWL_API_KEY` 或 `~/.firecrawl_key`、`/root/.firecrawl_key` 读取，绝不进仓库；
+- **省 Token**：每次搜索只回填前 5 条结果的标题 + 150 字摘要 + 链接，页面正文默认抓 1800 字并用 `focus` 做段内检索；
+- **省时间**：搜索通道并发（总闸门 7s），整题默认预算 168s（平台单题限时 180s）；
+- **稳定性**：模型网关偶发 502/503 或超时时自动退避重试；工具调用标记原样写进正文会被识别并重试；trace 的 `end_time` 保证不早于 `time`；输出前对 key 做脱敏；`--model` 参数会覆盖默认模型名；
+- **多模态**：图片先用 OCR，再用多模态模型先输出“结论”再列依据；折线图/柱状图逐刻度核对；`web_fetch` 可直接读取图片 URL，图片抓取失败会尝试常见尺寸与 Referer 变体；
 - **PDF / 财报**：支持直接抓 PDF（最大 12MB）并用 `pdftotext -layout` 解析，`focus` 会优先返回数字列最多的表格行；代理 SSL 或 403/451 被拦截时自动改直连重试；
-- **面向未知题**：提示词只给通用检索策略（拆子问题、中英文换词、官网原文、交叉核对、表格精确定位、严格输出格式、不自行用错期间数据加减），不含任何题目答案。
+- **面向未知题**：提示词只给通用检索策略（规划、原文核对、证据记录、进度反思、交叉验证、严格输出格式），不含任何题目答案。
 
 真实评测 `websearch-bench@v1`（5 题）当前最好成绩：**80 分（4/5）**，总约 5.4 万 Token / 112.8 s。
 
@@ -71,8 +75,8 @@ stdout 会输出一对 `<hb_result>...</hb_result>`，其中 JSON 含：
 - `trace`：轨迹文件绝对路径（jsonl，字段 `seq / turn / time / role / content`，工具行含 `name / arguments / result / end_time`）。
 
 可选环境变量：`AGENT_MODEL`（默认 `deepseek-flash`）、`AGENT_DEADLINE`（默认 168s；带图片附件预检时自动 52s）、
-`AGENT_MAX_ROUNDS`（默认 12）、`AGENT_PLAN_TOKENS`（默认 640）、`AGENT_ANSWER_TOKENS`（默认 720）、
-`AGENT_SEARCH_TOP`（默认 5）、`AGENT_SNIPPET`（默认 150）、`AGENT_FETCH_CHARS`（默认 1800）、
+`AGENT_MAX_ROUNDS`（默认 16）、`AGENT_PLAN_TOKENS`（默认 640）、`AGENT_ANSWER_TOKENS`（默认 1100）、
+`AGENT_VISION_MODEL`（视觉模型名，默认同 `AGENT_MODEL`）、`AGENT_SEARCH_TOP`（默认 5）、`AGENT_SNIPPET`（默认 150）、`AGENT_FETCH_CHARS`（默认 2000）、
 `AGENT_LOG_DIR`（默认 `/tmp/dsh_agent_logs`）。
 Firecrawl 凭据：`FIRECRAWL_API_KEY` 环境变量，或写到 `/root/.firecrawl_key` / `~/.firecrawl_key`；
 可选 `FIRECRAWL_API_URL` 指向自建实例。

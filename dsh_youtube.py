@@ -136,13 +136,19 @@ def main():
                                    "hl": "en", "gl": "US"}},
             "continuation": token,
         }
-        try:
-            req_data = json.dumps(body).encode("utf-8")
-            raw2 = _open("https://www.youtube.com/youtubei/v1/browse?key=%s&prettyPrint=false" % key,
-                         timeout=10, data=req_data,
-                         headers={"Content-Type": "application/json"})
-            dd = json.loads(raw2.decode("utf-8", "replace"))
-        except Exception:                                         # noqa: BLE001
+        dd = None
+        for attempt in range(3):
+            try:
+                req_data = json.dumps(body).encode("utf-8")
+                raw2 = _open("https://www.youtube.com/youtubei/v1/browse?key=%s&prettyPrint=false" % key,
+                             timeout=10, data=req_data,
+                             headers={"Content-Type": "application/json"})
+                dd = json.loads(raw2.decode("utf-8", "replace"))
+                break
+            except Exception:                                     # noqa: BLE001
+                if attempt < 2 and time.time() - t0 < max_seconds - 3:
+                    time.sleep(0.8 * (attempt + 1))
+        if dd is None:
             break
         before = len(items)
         _parse_items(dd, items)
@@ -161,7 +167,8 @@ def main():
     if not ranked:
         print("未解析到频道视频列表")
         return 0
-    lines = ["YouTube 频道视频播放量排行（共扫描 %d 个视频，%d 页；按播放量从高到低）：" % (len(ranked), pages)]
+    lines = ["YouTube 频道视频播放量排行（共扫描 %d 个视频，%d 页；%s；按播放量从高到低）：" % (
+        len(ranked), pages, "已完整扫描" if not token else "扫描因限制提前结束，可能仍有未列出的视频")]
     for i, (vid, vc, title) in enumerate(ranked[:12], 1):
         lines.append("%d. %s | %s | https://www.youtube.com/watch?v=%s" % (i, vc or "播放量未知", title[:120], vid))
     print("\n".join(lines))
