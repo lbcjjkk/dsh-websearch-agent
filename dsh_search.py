@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""检索工具：三通道并发（Google News 英文 / 360 搜索中文 / DuckDuckGo HTML）。
+"""检索工具：多通道并发（Google News / Bing News / 360 / Wikipedia / DDG Lite / GitHub）。
 
 限时答题场景的取舍：
-  * 三个通道同时发，谁先回来算谁的，慢通道到点直接丢，不拖整题；
+  * 多通道同时发，谁先回来算谁的，慢通道到点直接丢，不拖整题；
+  * 结果按通道轮询混排，避免某个站点刷屏把其他来源全挤出前 5 条；
   * URL 一律还原成真实站点 —— 360 读 data-mdurl，DDG 解 uddg 参数，
     绝不把「/link?url=…」这种跳转串交给模型（模型打不开，还占字符）；
   * 时间只认真解析出来的绝对日期，解析不到就留空 —— 绝不拿「当前时间」冒充发布时间；
@@ -86,13 +87,18 @@ def clean(text):
     return SPACE_RE.sub(" ", text).strip()
 
 
-def fetch(opener, url, timeout=None):
+def fetch(opener, url, timeout=None, headers=None):
     """单次 GET：返回 (状态码, 文本)。网络错误记 0，由调用方决定要不要熔断。"""
     budget = min(timeout if timeout is not None else REQUEST_TIMEOUT, REQUEST_TIMEOUT)
     if budget <= 0.3:
         return 0, ""
     try:
-        with opener.open(url, timeout=budget) as resp:
+        def _open():
+            if headers:
+                req = urllib.request.Request(url, headers=headers)
+                return opener.open(req, timeout=budget)
+            return opener.open(url, timeout=budget)
+        with _open() as resp:
             raw = resp.read(MAX_READ_BYTES)
             status = resp.getcode()
     except urllib.error.HTTPError as exc:
@@ -175,10 +181,11 @@ def trip(name, reason):
 
 
 def google_news(opener, query, timeout):
-    """Google News RSS：只做英文区。中文查询直接返回空，交给 360 新闻。"""
+    """Google News RSS：按查询语言切换区域，中英文时事都能拿到最新标题。"""
     if CJK_RE.search(query):
-        return []
-    loc = {"hl": "en-US", "gl": "US", "ceid": "US:en"}
+        loc = {"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"}
+    else:
+        loc = {"hl": "en-US", "gl": "US", "ceid": "US:en"}
     url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(dict(q=query, **loc))
     status, xml = fetch(opener, url, timeout)
     if status != 200 or not xml:
@@ -280,31 +287,49 @@ def m_news360(opener, query, timeout):
 
 
 def ddg_html(opener, query, timeout):
-    """DuckDuckGo HTML 版：不限语言。202 或 0 条即熔断 120s，不重试。"""
+    """DuckDuckGo Lite：不限语言，带真实站点链接和摘要。202 或 0 条即熔断 120s。"""
     if on_cooldown("ddg"):
         return []
-    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
-    status, page = fetch(opener, url, timeout)
-    if status == 202:
-        trip("ddg", "HTTP 202 限流")
+    url = "https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query})
+    status, page = fetch(opener, url, timeout, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": "https://lite.duckduckgo.com/",
+    })
+    if status in (202, 403, 429):
+        trip("ddg", "HTTP %d 限流" % status)
         return []
     out = []
     if status == 200 and page:
-        for match in re.finditer(
-                r'<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+        anchors = list(re.finditer(
+            r'<a\b([^>]*class=["\']result-link["\'][^>]*)>(.*?)</a>', page, re.S | re.I))
+        for idx, match in enumerate(anchors):
             if len(out) >= MAX_PER_CHANNEL:
                 break
-            title = clean(match.group(2))
+            attrs, inner = match.group(1), match.group(2)
+            href_m = re.search(r'href=["\']([^"\']+)["\']', attrs, re.I)
+            if not href_m:
+                continue
+            title = clean(inner)
             if len(title) < 4:
                 continue
+            real = html.unescape(href_m.group(1))
+            real = unwrap_ddg(real)
+            if real.startswith("//"):
+                real = "https:" + real
+            next_pos = anchors[idx + 1].start() if idx + 1 < len(anchors) else match.end() + 2500
+            snippet = ""
+            sm = re.search(r'<td[^>]*class=["\']result-snippet["\'][^>]*>(.*?)</td>',
+                           page[match.end():next_pos], re.S | re.I)
+            if sm:
+                snippet = clean(sm.group(1))
             out.append({"channel": "ddg",
                         "title": title,
-                        "url": unwrap_ddg(match.group(1)),
-                        "time": "",            # HTML 版没有发布时间，不猜
+                        "url": real,
+                        "time": "",            # Lite 版没有发布时间，不猜
+                        "snippet": snippet if len(snippet) >= 8 else "",
                         "source": "duckduckgo.com",
-                        "fetchable": True})
-    if not out:
-        trip("ddg", "0 条结果")
+                        "fetchable": real.startswith("http")})
     return out
 
 
@@ -346,6 +371,39 @@ def bing_news(opener, query, timeout):
                     "snippet": snippet,
                     "source": "bing.com/news",
                     "fetchable": bool(real.startswith("http"))})
+    return out
+
+
+def wiki_search(opener, query, timeout):
+    """维基百科搜索 API：人物/奖项/历史/地理类事实的高信噪比线索。"""
+    lang = "zh" if CJK_RE.search(query) else "en"
+    url = "https://%s.wikipedia.org/w/api.php?" % lang + urllib.parse.urlencode(
+        {"action": "query", "list": "search", "srsearch": query,
+         "srlimit": MAX_PER_CHANNEL, "format": "json"})
+    status, body = fetch(opener, url, timeout, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    })
+    if status != 200 or not body:
+        return []
+    try:
+        data = json.loads(body)
+    except Exception:                                              # noqa: BLE001
+        return []
+    out = []
+    for item in (data.get("query") or {}).get("search") or []:
+        title = str(item.get("title") or "").strip()
+        if len(title) < 2:
+            continue
+        snippet = clean(item.get("snippet") or "")
+        out.append({"channel": "wiki",
+                    "title": "%s - 维基百科" % title,
+                    "url": "https://%s.wikipedia.org/wiki/%s"
+                           % (lang, urllib.parse.quote(title.replace(" ", "_"))),
+                    "time": "",
+                    "snippet": snippet,
+                    "source": "%s.wikipedia.org" % lang,
+                    "fetchable": True})
     return out
 
 
@@ -477,8 +535,13 @@ def github_search(opener, query, timeout):
 CHANNELS = (("google-news", google_news, "auto"),
             ("bing-news", bing_news, "auto"),
             ("360-web", news360, "direct"),
-            ("github", github_search, "auto"),
-            ("ddg", ddg_html, "proxy"))
+            ("wiki", wiki_search, "auto"),
+            ("ddg", ddg_html, "proxy"),
+            ("github", github_search, "auto"))
+
+# 展示时的通道优先级：综合网页 > 中文网页 > 新闻 > 百科 > 技术。
+CHANNEL_RANK = ("360-web", "ddg", "bing-news", "google-news",
+                "wiki", "github")
 
 
 def run_channels(opener, query):
@@ -507,15 +570,22 @@ def run_channels(opener, query):
 
 
 def dedup(rows):
-    """同一个真实地址只留一条（三通道常撞同一篇），带时间的排前面。"""
-    seen, out = set(), []
+    """去重后按通道轮询混排：各通道保留自己的相关性顺序，前 5 条不会只剩一个站。"""
+    seen, buckets = set(), {}
     for row in rows:
         key = (row.get("url") or row.get("title") or "").strip().lower()
         if not key or key in seen:
             continue
         seen.add(key)
-        out.append(row)
-    out.sort(key=lambda r: (r.get("time") or ""), reverse=True)
+        buckets.setdefault(row.get("channel") or "other", []).append(row)
+    channels = [c for c in CHANNEL_RANK if c in buckets]
+    channels += [c for c in buckets if c not in channels]
+    out, depth = [], 0
+    while any(len(buckets[c]) > depth for c in channels):
+        for c in channels:
+            if len(buckets[c]) > depth:
+                out.append(buckets[c][depth])
+        depth += 1
     return out
 
 

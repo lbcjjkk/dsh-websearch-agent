@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 
 PROXY = "http://127.0.0.1:7897"
+_PROXY_UP = None
 
 # 快速失败：正文只要前 2000 字符（核心数据都在这儿），多余内容只会拖慢生成。
 DEFAULT_CHARS = int(os.environ.get("DSH_FETCH_CHARS") or 2000)
@@ -65,17 +66,25 @@ def is_blocked_host(url):
     return any(k in host for k in BLOCKED_HOST_KEYWORDS)
 
 
+def proxy_alive():
+    global _PROXY_UP
+    if _PROXY_UP is not None:
+        return _PROXY_UP
+    try:
+        import socket
+        host, port = PROXY.split("//", 1)[1].split(":")
+        conn = socket.create_connection((host, int(port)), timeout=2)
+        conn.close()
+        _PROXY_UP = True
+    except Exception:
+        _PROXY_UP = False
+    return _PROXY_UP
+
+
 def build_opener(use_proxy=True):
     handlers = []
-    if use_proxy:
-        try:
-            import socket
-            host, port = PROXY.split("//", 1)[1].split(":")
-            conn = socket.create_connection((host, int(port)), timeout=2)
-            conn.close()
-            handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
-        except Exception:
-            pass
+    if use_proxy and proxy_alive():
+        handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
     return urllib.request.build_opener(*handlers)
 
 
@@ -112,8 +121,12 @@ def request(url, timeout=REQUEST_TIMEOUT, use_proxy=True):
     })
     opener = build_opener(use_proxy=use_proxy)
     resp = opener.open(req, timeout=timeout)
-    body = resp.read(2 * 1024 * 1024)
-    return resp.getcode(), resp.geturl(), resp.headers.get("Content-Type", ""), body
+    ctype = resp.headers.get("Content-Type", "")
+    final = resp.geturl()
+    limit = 12 * 1024 * 1024 if ("pdf" in ctype.lower() or
+                                  final.lower().split("?")[0].endswith(".pdf")) else 2 * 1024 * 1024
+    body = resp.read(limit)
+    return resp.getcode(), final, ctype, body
 
 
 def fetch_any(url, timeout=REQUEST_TIMEOUT):
@@ -126,11 +139,20 @@ def fetch_any(url, timeout=REQUEST_TIMEOUT):
         return status, final, ctype, body, ""
     except urllib.error.HTTPError as exc:
         try:
-            body = exc.read(2 * 1024 * 1024)
+            body = exc.read(12 * 1024 * 1024)
         except Exception:                                          # noqa: BLE001
             body = b""
         headers = getattr(exc, "headers", None)
         ctype = headers.get("Content-Type", "") if headers else ""
+        # 代理出口 IP 被部分站点拦截（403/451），但服务器直连可能正常，短超时补试一次。
+        if exc.code in (403, 429, 451, 502, 503) and proxy_alive():
+            try:
+                st2, final2, ctype2, body2 = request(
+                    url, timeout=min(timeout, 3.5), use_proxy=False)
+                if st2 == 200 and body2:
+                    return st2, final2, ctype2, body2, ""
+            except Exception:                                      # noqa: BLE001
+                pass
         return exc.code, (exc.geturl() or url), ctype, body, str(exc)
     except Exception as exc:                                       # noqa: BLE001
         # 代理偶发 SSL/连接错误（如部分港交所/政府域名）时，立即改直连再试一次。
